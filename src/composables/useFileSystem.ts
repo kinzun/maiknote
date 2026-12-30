@@ -129,12 +129,12 @@ export function useFileSystem() {
   /**
    * Write a single note file (optionally to a directory folder)
    */
-  async function writeNote(fileName: string, content: string, dir?: string): Promise<void> {
+  async function writeNote(fileName: string, content: string, dir?: string, createOnly = false): Promise<string> {
     try {
       const path = await getContentPath()
       const args: Record<string, unknown> = { basePath: path, fileName, content }
       if (dir) args.dir = dir
-      await safeInvoke('write_note', args)
+      return await safeInvoke<string>('write_note', { ...args, createOnly })
     } catch (e) {
       // 正文没写进去就是这条笔记的内容丢了，必须让上层感知（H4）：
       // 保留原始错误往上抛，由 noteStore 打印 + 重新排进保存队列
@@ -223,7 +223,7 @@ export function useFileSystem() {
     fromDir: string | null,
     toDir: string | null,
     newFileName?: string
-  ): Promise<void> {
+  ): Promise<string> {
     const from = fromDir ?? '(root)'
     const to = toDir ?? '(root)'
     try {
@@ -232,7 +232,7 @@ export function useFileSystem() {
       if (fromDir !== null) args.fromDir = fromDir
       if (toDir !== null) args.toDir = toDir
       if (newFileName) args.newFileName = newFileName
-      await safeInvoke('move_note_file', args)
+      return await safeInvoke<string>('move_note_file', args)
     } catch (e) {
       // 搬运失败 = 内存里目录/文件名已改、磁盘还停在原处（假成功）：
       // 日志带 from/to 方便定位，抛给调用方回滚内存状态

@@ -746,6 +746,7 @@ async function copySelection() {
   hideContextMenu()
   const ok = await copyText(text)
   if (ok) {
+    noteStore.recordCopy()
     showToast(t('toast.copied'))
   } else {
     console.error('复制失败: 剪贴板写入被拒绝')

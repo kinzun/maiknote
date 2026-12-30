@@ -457,6 +457,7 @@ watch(() => noteStore.filterDirectoryId, (newId, oldId) => {
 watch(
   () => currentNote.value?.id,
   async (newId, oldId) => {
+    if (oldId && newId !== oldId && searchVisible.value) closeSearch()
     // 目录切换方向（up/down）：由组件根据目录位置推断并覆盖 store 方向
     if (pendingDirChange) {
       noteStore.navDirection = pendingDirChange
@@ -599,6 +600,7 @@ let wheelEndTimer: ReturnType<typeof setTimeout>
 
 onMounted(() => {
   window.addEventListener('marknote:delete-note', handleVortexDelete)
+  window.addEventListener('marknote:search-hit', showSearchHit)
   const editor = document.querySelector('.editor-container')
   if (editor) {
     editor.addEventListener('wheel', handleWheel as EventListener, { passive: false })
@@ -628,6 +630,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   window.removeEventListener('marknote:delete-note', handleVortexDelete)
+  window.removeEventListener('marknote:search-hit', showSearchHit)
   // 在组件卸载前同步源码模式下的内容
   if (isSourceMode.value && sourceTextareaRef.value && currentNote.value) {
     // 确保 textarea 的内容同步到 localContent 和 store
@@ -779,6 +782,22 @@ function applySearchQuery(query: string) {
       searchCurrentIndex.value = state.matches > 0 ? state.currentIndex + 1 : 0
     }
   }
+}
+
+function showSearchHit(event: Event) {
+  const { id, query } = (event as CustomEvent<{ id: string; query: string }>).detail
+  if (id !== currentNote.value?.id || isLoadFailed.value) return
+  searchQuery.value = query
+  applySearchQuery(query)
+  // 部分 Markdown 链接地址只存在于源码，富文本中无对应的可视文本。
+  if (!searchMatchCount.value) return closeSearch()
+  searchVisible.value = true
+  if (isSourceMode.value) selectSourceMatch(0)
+  nextTick(() => {
+    if (id !== currentNote.value?.id || !searchVisible.value) return
+    document.querySelector('.editor-container .search-match-current')?.scrollIntoView({ block: 'center' })
+    document.querySelector<HTMLInputElement>('.editor-container .search-input')?.focus()
+  })
 }
 
 function handleSearchInput(e: Event) {

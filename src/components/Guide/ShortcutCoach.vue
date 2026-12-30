@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /**
- * 首次引导的最后一环：把「⌥⌘A 唤出 / 收起」从说明变成肌肉记忆。
+ * 首次引导的最后一环：把「⌥⌘M 唤出 / 收起」从说明变成肌肉记忆。
  *
  * 不做模态——卡片挂在底部，用户必须真的按一次（窗口收起）再按一次（窗口回来），
  * 才写 shortcutTutorialSeen 并退场。App.vue 通过 marknote:main-toggled 事件和
@@ -43,7 +43,7 @@ onBeforeUnmount(() => {
         <p class="coach-sub">{{ t('coach.sub') }}</p>
       </div>
       <div class="coach-keys" aria-hidden="true">
-        <kbd>⌥</kbd><kbd>⌘</kbd><kbd>A</kbd>
+        <kbd>⌥</kbd><kbd>⌘</kbd><kbd>M</kbd>
       </div>
     </div>
 

@@ -5,6 +5,8 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { PhysicalPosition } from '@tauri-apps/api/dpi'
 import { useSettingStore, DEFAULT_IP_API_URL, normalizeIpApiUrl, DEFAULT_SHORTCUTS, type ShortcutSettings, type ShortcutScope, type PinOffBehavior, type CodeTheme, type EditorStylePreset, type DesktopNoteLevel, type UpdateCheckFrequency } from '@/stores/settingStore'
 import { useNoteStore } from '@/stores/noteStore'
+import { DEFAULT_GROUP_PROMPT, DEFAULT_ORGANIZE_PROMPT } from '@/utils/smartOrganize'
+import { identifier } from '../../../src-tauri/tauri.conf.json'
 import { useWebdavStore } from '@/stores/webdavStore'
 import { editorStylePresets } from '@/composables/editorStylePresets'
 import { useAssistantsStore, defaultAssistants, type Assistant } from '@/stores/assistantsStore'
@@ -25,6 +27,8 @@ import { SIDEBAR_LIGHT_PRESETS, SIDEBAR_DARK_PRESETS, isCustomSidebarColor } fro
 
 // 安全获取 Tauri 窗口
 const isTauri = typeof window !== 'undefined' && ('__TAURI__' in window || '__TAURI_INTERNALS__' in window)
+// Lab 使用独立副本，不探测原版的 iCloud 权限或管理其 Skill 链接。
+const showICloudTools = identifier === 'com.april.maiknote'
 const appWindow = isTauri ? getCurrentWindow() : null
 
 let dragState = false
@@ -285,7 +289,7 @@ function setDesktopNoteLevel(level: DesktopNoteLevel) {
 
 watch(activeCategory, (category) => {
   // 只读探测：权限状态 + 各落点状态，不会自动创建链接
-  if (category === 'ai') {
+  if (category === 'ai' && showICloudTools) {
     void checkFullDiskAccess()
     void loadSkillSync()
   }
@@ -519,6 +523,12 @@ interface SearchItem {
   descKey?: string
 }
 
+const organizeSwitches = ['autoOrganize', 'autoGroup', 'autoDiscoverGroups', 'autoTags'] as const
+const organizePrompts = {
+  organizePrompt: DEFAULT_ORGANIZE_PROMPT,
+  groupPrompt: DEFAULT_GROUP_PROMPT,
+}
+
 const searchItems = computed(() => {
   const raw: SearchItem[] = [
     { id: 'language', category: 'general', labelKey: 'settings.language' },
@@ -563,6 +573,13 @@ const searchItems = computed(() => {
     { id: 'aiUrl', category: 'ai', labelKey: 'settings.aiUrl' },
     { id: 'aiKey', category: 'ai', labelKey: 'settings.aiKey' },
     { id: 'aiModel', category: 'ai', labelKey: 'settings.aiModel' },
+    { id: 'smartOrganizeEnabled', category: 'ai', labelKey: 'settings.smartOrganize', descKey: 'settings.smartOrganizeDesc' },
+    ...(settingStore.settings.smartOrganizeEnabled
+      ? [...organizeSwitches, 'reviewTopics', 'organizePrompt', 'groupPrompt']
+      : []).map(id => ({
+      id, category: 'ai' as const, labelKey: `settings.${id}`,
+      descKey: id.startsWith('auto') ? `settings.${id}Desc` : 'settings.smartOrganize',
+    })),
     { id: 'aiBaiduKey', category: 'ai', labelKey: 'settings.aiBaiduKey', descKey: 'settings.aiBaiduKeyDesc' },
     { id: 'aiMyAssistants', category: 'ai', labelKey: 'settings.aiMyAssistants', descKey: 'settings.assistantOrderHint' },
     { id: 'fdaTitle', category: 'ai', labelKey: 'settings.fdaTitle', descKey: 'settings.fdaDesc' },
@@ -591,7 +608,7 @@ const searchItems = computed(() => {
     { id: 'versionTags', category: 'about', labelKey: 'settings.versionTags' },
     { id: 'privacyTitle', category: 'about', labelKey: 'settings.privacyTitle' },
   ]
-  return raw.map((item) => ({
+  return raw.filter(item => showICloudTools || !['fdaTitle', 'skillSync'].includes(item.id)).map((item) => ({
     ...item,
     label: t(item.labelKey),
     desc: item.descKey ? t(item.descKey) : '',
@@ -2376,6 +2393,76 @@ async function handleSkillUnlink(target: SkillTargetInfo) {
               </div>
 
               <div class="group">
+                <div class="card organize-card">
+                  <div class="row" data-setting-id="smartOrganizeEnabled">
+                    <div class="organize-label">
+                      <span class="row-title">{{ $t('settings.smartOrganize') }}</span>
+                      <span id="organize-master-desc">{{ $t('settings.smartOrganizeDesc') }}</span>
+                    </div>
+                    <button
+                      class="switch"
+                      :class="{ on: settingStore.settings.smartOrganizeEnabled }"
+                      type="button"
+                      role="switch"
+                      :aria-label="$t('settings.smartOrganize')"
+                      aria-describedby="organize-master-desc"
+                      :aria-checked="settingStore.settings.smartOrganizeEnabled"
+                      @click="settingStore.updateSettings('smartOrganizeEnabled', !settingStore.settings.smartOrganizeEnabled)"
+                    >
+                      <span class="switch-knob"></span>
+                    </button>
+                  </div>
+                  <template v-if="settingStore.settings.smartOrganizeEnabled">
+                    <div class="row" id="organize-hint">{{ $t('settings.organizeHint') }}</div>
+                    <div v-for="key in organizeSwitches" :key="key" class="row" :data-setting-id="key">
+                      <div class="organize-label">
+                        <span class="row-title">{{ $t(`settings.${key}`) }}</span>
+                        <span :id="key + '-desc'">{{ $t(`settings.${key}Desc`) }}</span>
+                      </div>
+                      <button
+                        class="switch"
+                        :class="{ on: settingStore.settings[key] }"
+                        type="button"
+                        role="switch"
+                        :aria-label="$t(`settings.${key}`)"
+                        :aria-describedby="key + '-desc organize-hint'"
+                        :aria-checked="settingStore.settings[key]"
+                        @click="settingStore.updateSettings(key, !settingStore.settings[key])"
+                      >
+                        <span class="switch-knob"></span>
+                      </button>
+                    </div>
+                    <div class="row" data-setting-id="reviewTopics">
+                      <button class="btn" type="button" @click="noteStore.requestTopicReview()">
+                        <i class="i-mdi-folder-refresh-outline"></i>
+                        {{ $t('settings.reviewTopics') }}
+                      </button>
+                    </div>
+                    <div v-for="(prompt, key) in organizePrompts" :key="key" class="row row-col" :data-setting-id="key">
+                      <div class="row-left">
+                        <label class="row-title" :for="key">{{ $t(`settings.${key}`) }}</label>
+                        <button
+                          class="link-btn"
+                          type="button"
+                          :aria-label="$t('settings.ipApiUrlReset') + ' · ' + $t(`settings.${key}`)"
+                          @click="settingStore.updateSettings(key, prompt)"
+                        >{{ $t('settings.ipApiUrlReset') }}</button>
+                      </div>
+                      <textarea
+                        :id="key"
+                        class="input"
+                        rows="4"
+                        spellcheck="false"
+                        :value="settingStore.settings[key]"
+                        :placeholder="prompt"
+                        @input="settingStore.updateSettings(key, ($event.target as HTMLTextAreaElement).value)"
+                      ></textarea>
+                    </div>
+                  </template>
+                </div>
+              </div>
+
+              <div class="group">
                 <div class="group-label">{{ $t('settings.groupMyAssistants') }}</div>
                 <div class="card">
                   <div class="row">
@@ -2459,7 +2546,7 @@ async function handleSkillUnlink(target: SkillTargetInfo) {
                 </div>
               </div>
 
-              <div class="group">
+              <div v-if="showICloudTools" class="group">
                 <div class="group-label">{{ $t('settings.groupSystem') }}</div>
                 <div class="card">
                   <div class="row" data-setting-id="fdaTitle">
@@ -3471,6 +3558,35 @@ async function handleSkillUnlink(target: SkillTargetInfo) {
 .input.compact {
   width: 240px;
   max-width: 100%;
+}
+
+.organize-card .row-left {
+  justify-content: space-between;
+}
+
+.organize-label {
+  display: grid;
+  gap: 3px;
+}
+
+.organize-card .switch:disabled {
+  opacity: .45;
+  cursor: not-allowed;
+}
+
+#organize-hint,
+.organize-label > span + span {
+  font-size: 12px;
+  color: var(--st-text-dim);
+  line-height: 1.5;
+}
+
+.organize-card textarea.input {
+  height: auto;
+  padding: 8px 9px;
+  line-height: 1.6;
+  resize: vertical;
+  font-family: inherit;
 }
 
 .input:focus {

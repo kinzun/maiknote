@@ -2730,8 +2730,8 @@ async fn sync_registry(app: &AppHandle, pending_spaces: &PendingSpacesMap) -> Re
     let mut local: BTreeMap<String, LocalSpaceInfo> = BTreeMap::new();
     let mut used_paths: BTreeSet<String> = BTreeSet::new();
 
-    if let Ok(home) = std::env::var("HOME") {
-        let p = format!("{home}/Library/Mobile Documents/com~apple~CloudDocs/MaikNote");
+    if let Ok(root) = crate::workspace::lab_notes(app) {
+        let p = root.to_string_lossy().into_owned();
         used_paths.insert(p.clone());
         let configured = cfg.workspaces.get("icloud").map(|w| w.remote_dir.clone()).unwrap_or_default();
         local.insert("icloud".to_string(), LocalSpaceInfo {
@@ -2922,8 +2922,8 @@ fn read_workspace_entries(app: &AppHandle) -> BTreeMap<String, (String, String, 
         }
     }
     if !out.contains_key("icloud") {
-        if let Ok(home) = std::env::var("HOME") {
-            let p = format!("{home}/Library/Mobile Documents/com~apple~CloudDocs/MaikNote");
+        if let Ok(root) = crate::workspace::lab_notes(app) {
+            let p = root.to_string_lossy().into_owned();
             out.insert("icloud".to_string(), ("默认空间".to_string(), p, "icloud".to_string()));
         }
     }

@@ -4,7 +4,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { PhysicalPosition } from '@tauri-apps/api/dpi'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import { readTextFile, writeTextFile } from '@tauri-apps/plugin-fs'
-import { useNoteStore, extractTitle } from '@/stores/noteStore'
+import { useNoteStore } from '@/stores/noteStore'
 import { useSettingStore } from '@/stores/settingStore'
 import { setNativeDialogOpen } from '@/stores/dialogStore'
 import { usePinWindow } from '@/composables/usePinWindow'
@@ -31,33 +31,24 @@ const appWindow = isTauri ? getCurrentWindow() : null
 // 响应式追踪置顶状态
 const isPinned = computed(() => settingStore.settings.alwaysOnTop)
 
-// 当前笔记标题：取正文首个有内容的行，去掉 Markdown 语法只显示文字
-// 无实际内容时不显示（extractTitle 兜底返回 'Untitled'，这里视为空）
-const noteTitle = computed(() => {
-  const content = noteStore.currentNote?.content
-  if (!content) return ''
-  const title = extractTitle(content)
-  return title === 'Untitled' ? '' : title
-})
-
-// 标题栏上显示的名字：正文没标题时退回到文件名（空笔记也能点开改）
+// 手动或智能命名后，正文第一行不再代表标题。
 const displayTitle = computed(() => {
-  if (noteTitle.value) return noteTitle.value
-  return (noteStore.currentNote?.fileName ?? '').replace(/\.md$/i, '')
+  const note = noteStore.currentNote
+  return note?.title || note?.fileName?.replace(/\.md$/i, '') || ''
 })
 
 // 标题栏行为：auto-hide 默认隐藏鼠标悬停时显示，always-show 始终显示
 const isVisible = ref(false)
 
-// 点击标题栏文件名可直接重命名（文件名 + 正文标题行一起改）
+// 点击标题栏文件名可直接重命名（不改正文）
 const renaming = ref(false)
 const renameDraft = ref('')
 const renameInputRef = ref<HTMLInputElement | null>(null)
 
 function startRename() {
   const note = noteStore.currentNote
-  if (!note) return
-  renameDraft.value = displayTitle.value || noteTitle.value || note.fileName?.replace(/\.md$/i, '') || ''
+  if (!note || note.isLocked || note.loadError) return
+  renameDraft.value = displayTitle.value
   renaming.value = true
   // 编辑期间不要让标题栏因鼠标离开而消失
   isVisible.value = true

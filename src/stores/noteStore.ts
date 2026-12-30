@@ -5,8 +5,10 @@ import { useFileSystem } from '@/composables/useFileSystem'
 import { useDirectoryStore } from '@/stores/directoryStore'
 import { useSettingStore } from '@/stores/settingStore'
 import { useWorkspaceStore } from '@/stores/workspaceStore'
-import { directoryRelPath, directoryIdFromRelPath, fileNameForTitle, sanitizePathSegment } from '@/utils/notePath'
-import { replaceWikiLinkTitle } from '@/composables/useNoteLinks'
+import { directoryRelPath, directoryIdFromRelPath, fileNameForTitle } from '@/utils/notePath'
+import { isSensitive, NOTE_TYPES, readAnalysis } from '@/utils/smartOrganize'
+import { useNoteOrganization, type OrganizationPatch } from '@/composables/useNoteOrganization'
+import { useNoteUsage } from '@/composables/useNoteUsage'
 import i18n from '@/i18n'
 
 const TITLE_MAX_LENGTH = 50
@@ -42,7 +44,9 @@ function stripMarkdown(line: string): string {
 export function extractTitle(content: string): string {
   for (const line of content.split('\n', TITLE_SCAN_LINES)) {
     const text = stripMarkdown(line)
-    if (text) return text.substring(0, TITLE_MAX_LENGTH)
+    if (!text) continue
+    if (isSensitive(line) || isSensitive(text)) return '私密笔记'
+    return Array.from(text.slice(0, TITLE_MAX_LENGTH * 2)).slice(0, TITLE_MAX_LENGTH).join('')
   }
   return 'Untitled'
 }
@@ -69,6 +73,14 @@ function emitNoteSaved(fileName: string, dir: string | null): void {
       console.error('note saved listener failed:', e)
     }
   }
+}
+
+export function isNoteEmpty(note: Note | null): boolean {
+  if (!note) return false
+  // 读取失败的笔记只是暂时没拿到正文，不能当空笔记删掉
+  if (note.loadError) return false
+  // 空行标记是零宽空格，trim() 不会去掉它，这里显式清掉再判断
+  return !note.content || note.content.replace(/\u200b/g, '').trim() === ''
 }
 
 export const useNoteStore = defineStore('note', () => {
@@ -127,29 +139,16 @@ export const useNoteStore = defineStore('note', () => {
       throw new Error(`笔记读取失败，已暂停保存：${note.loadError}`)
     }
     const dir = dirRelPath(note.directoryId)
-    const desired = uniqueFileName(note.directoryId, fileNameForTitle(note.title), note.id)
-    if (note.fileName && note.fileName !== desired) {
-      await fs.moveNoteFile(note.fileName, dir ?? null, dir ?? null, desired)
+    // 旧笔记沿用索引里的实际文件名。只有新草稿才跟随首行。
+    if (note.fileName && note.titleSource === 'firstLine') {
+      const desired = uniqueFileName(note.directoryId, fileNameForTitle(note.title), note.id)
+      if (note.fileName !== desired) {
+        note.fileName = await fs.moveNoteFile(note.fileName, dir ?? null, dir ?? null, desired)
+      }
     }
-    note.fileName = desired
-    await fs.writeNote(desired, note.content, dir)
-    emitNoteSaved(desired, dir ?? null)
-  }
-
-  /**
-   * 把正文里「产生标题的那一行」换成新名字，保留原有 Markdown 前缀（如 "# "、"1. "）
-   * 这样文件名、标题、正文三处始终保持一致
-   */
-  function replaceTitleLine(content: string, title: string): string {
-    const lines = content.split('\n')
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i]
-      if (!line.trim()) continue
-      const prefix = line.match(/^[\s>]*(?:#{1,6}\s+|(?:[-*+]|\d+[.)])\s+|\[[ xX]\]\s+)?/)?.[0] ?? ''
-      lines[i] = `${prefix}${title}`
-      return lines.join('\n')
-    }
-    return content.trim() ? content : `${title}\n`
+    const name = note.fileName || uniqueFileName(note.directoryId, fileNameForTitle(note.title), note.id)
+    note.fileName = await fs.writeNote(name, note.content, dir, !note.fileName)
+    emitNoteSaved(note.fileName, dir ?? null)
   }
 
   // State
@@ -169,6 +168,16 @@ export const useNoteStore = defineStore('note', () => {
   const saveRetryPending = ref(false)
   /** 重试读取成功后递增的轻量信号：通知编辑器强制同步正文并重建实例 */
   const noteReloadToken = ref(0)
+  const settings = useSettingStore()
+  const preferSmart = ref(localStorage.getItem('fileTree.view') !== 'folders')
+  const smartView = computed({
+    get: () => settings.settings.smartOrganizeEnabled && preferSmart.value,
+    set: (smart: boolean) => {
+      if (!settings.settings.smartOrganizeEnabled) return
+      preferSmart.value = smart
+      localStorage.setItem('fileTree.view', smart ? 'smart' : 'folders')
+    },
+  })
   const filterDirectoryId = ref<string | null>(null) // null = root 目录
   const deletingNoteId = ref<string | null>(null) // 正在播放删除动画的笔记 ID
   // 导航方向：由导航行为显式设置，编辑器直接绑定此值控制切换动画（上一条=left、下一条/新建=right）
@@ -203,8 +212,19 @@ export const useNoteStore = defineStore('note', () => {
     activeNotes.value.findIndex(n => n.id === currentNoteId.value)
   )
 
-  /** 按 filterDirectoryId 过滤后的笔记列表（收藏的排在最前，和文件树顺序一致） */
+  watch(smartView, smart => {
+    if (!smart) {
+      filterDirectoryId.value = currentNote.value?.directoryId ?? null
+      useDirectoryStore().selectDirectory(filterDirectoryId.value)
+    }
+  }, { flush: 'sync' })
+
+  /** 翻页和总数跟随当前视图；跨文件夹的主题只算一次。 */
   const activeNoteList = computed(() => {
+    if (smartView.value) {
+      return activeNotes.value.slice().sort((a, b) =>
+        (a.smartGroup ?? '').localeCompare(b.smartGroup ?? '', 'zh-CN'))
+    }
     const list = filterDirectoryId.value === null
       ? activeNotes.value.filter(n => !n.directoryId)
       : activeNotes.value.filter(n => n.directoryId === filterDirectoryId.value)
@@ -241,15 +261,6 @@ export const useNoteStore = defineStore('note', () => {
     activeNotes.value.filter(n => n.isPinned)
   )
 
-  // Helper: Check if note is empty
-  function isNoteEmpty(note: Note | null): boolean {
-    if (!note) return false
-    // 读取失败的笔记只是暂时没拿到正文，不能当空笔记删掉
-    if (note.loadError) return false
-    // 空行标记是零宽空格，trim() 不会去掉它，这里显式清掉再判断
-    return !note.content || note.content.replace(/\u200b/g, '').trim() === ''
-  }
-
   // Helper: Show navigation hint
   let hintTimeout: number | null = null
   function showHint(message: string) {
@@ -257,7 +268,7 @@ export const useNoteStore = defineStore('note', () => {
       clearTimeout(hintTimeout)
     }
     navigationHint.value = { message, visible: true }
-    hintTimeout = setTimeout(() => {
+    hintTimeout = window.setTimeout(() => {
       navigationHint.value = { message: '', visible: false }
     }, 2000)
   }
@@ -339,7 +350,7 @@ export const useNoteStore = defineStore('note', () => {
       clearTimeout(saveTimeout)
       saveTimeout = null
     }
-    if (pendingSaveNotes.size === 0 && !metadataSavePending) return
+    if (!saveRunning && pendingSaveNotes.size === 0 && !metadataSavePending) return
     await runPendingSave()
   }
 
@@ -528,9 +539,25 @@ export const useNoteStore = defineStore('note', () => {
           console.error(`Failed to read note ${fileName}, save paused until retry:`, e)
         }
 
+        // 上一版把内容类型写在了分组字段；手动建的同名主题不迁移。
+        const legacyType = metadata.groups === undefined && metadata.smartGroups === undefined && !item.groupManual && !item.groupLock && !item.noteType && item.smartGroup && NOTE_TYPES.includes(item.smartGroup)
         loadedNotes.push({
           id: item.id,
           title: item.title,
+          titleSource: item.titleSource,
+          aiAnalysis: item.aiAnalysis && !loadError ? await readAnalysis(item.aiAnalysis, content) : item.aiAnalysis,
+          aliases: item.aliases,
+          groupId: legacyType ? undefined : item.groupId,
+          smartGroup: legacyType ? undefined : item.smartGroup,
+          groupSource: legacyType ? undefined : item.groupSource,
+          groupReason: legacyType ? undefined : item.groupReason,
+          noteType: legacyType ? item.smartGroup : item.noteType,
+          groupLock: item.groupLock,
+          groupManual: item.groupManual,
+          groupSuggestion: item.groupSuggestion,
+          suggestedGroup: item.suggestedGroup,
+          rejectedGroups: item.rejectedGroups,
+          ignoredGroup: item.ignoredGroup,
           content,
           createdAt: item.createdAt,
           updatedAt: item.updatedAt,
@@ -547,6 +574,7 @@ export const useNoteStore = defineStore('note', () => {
       }
 
       notes.value = loadedNotes
+      organization.loadSmartGroups(metadata.groups, metadata.smartGroups, useDirectoryStore().directories)
 
       // 迁移完成后把新的 metadata（含 fileName / 版本号）落盘
       if (migrated) {
@@ -565,7 +593,8 @@ export const useNoteStore = defineStore('note', () => {
       if (lastOpenedId && active.some(n => n.id === lastOpenedId)) {
         currentNoteId.value = lastOpenedId
       } else if (active.length > 0) {
-        currentNoteId.value = active[0].id
+        const favorite = smartView.value ? active.find(n => n.isPinned) : undefined
+        currentNoteId.value = (favorite ?? active[0]).id
       } else {
         createNoteAtHead()
       }
@@ -611,9 +640,25 @@ export const useNoteStore = defineStore('note', () => {
   async function saveMetadataToCloud(): Promise<void> {
     const metadata: NoteMetadata = {
       version: METADATA_VERSION,
+      groups: organization.groupList.value,
+      smartGroups: organization.smartGroups.value,
       notes: notes.value.map((note) => ({
         id: note.id,
         title: note.title,
+        titleSource: note.titleSource,
+        aiAnalysis: note.aiAnalysis,
+        aliases: note.aliases,
+        groupId: note.groupId,
+        smartGroup: note.smartGroup,
+        groupSource: note.groupSource,
+        groupReason: note.groupReason,
+        noteType: note.noteType,
+        groupLock: note.groupLock,
+        groupManual: note.groupManual,
+        groupSuggestion: note.groupSuggestion,
+        suggestedGroup: note.suggestedGroup,
+        rejectedGroups: note.rejectedGroups,
+        ignoredGroup: note.ignoredGroup,
         createdAt: note.createdAt,
         updatedAt: note.updatedAt,
         tags: note.tags,
@@ -630,38 +675,14 @@ export const useNoteStore = defineStore('note', () => {
     await fs.writeMetadata(metadata)
   }
 
-  /**
-   * Save a single note to iCloud immediately (for new notes)
-   */
+  /** 新建、切走和改名共用写入队列，避免在改名途中重新创建旧文件。 */
   async function saveNoteToCloud(note: Note): Promise<void> {
-    try {
-      // Save content to file（目录 / 文件名都按真实名字）
-      await syncNoteFileToDisk(note)
-
-      // Update metadata
-      await saveMetadataToCloud()
-    } catch (e) {
-      console.error('Failed to save note to iCloud:', e)
-      throw e
-    }
+    scheduleSave(note)
+    await flushPendingSave()
   }
 
-  /**
-   * 立即把某条笔记写盘（源码模式切换等场景，不等防抖）
-   */
   async function persistNoteNow(id: string): Promise<void> {
-    const note = notes.value.find(n => n.id === id)
-    if (!note || note.loadError) return
-    try {
-      await syncNoteFileToDisk(note)
-      await saveMetadataToCloud()
-    } catch (e) {
-      console.error('Failed to persist note now, queued for retry:', e)
-      recordSaveFailure(e)
-      pendingSaveNotes.add(note.id)
-      metadataSavePending = true
-      scheduleSave()
-    }
+    if (saveRunning || pendingSaveNotes.has(id)) await flushPendingSave()
   }
 
   /**
@@ -728,6 +749,8 @@ export const useNoteStore = defineStore('note', () => {
 
   /** 当前目录过滤下的 directoryId，新建笔记时使用 */
   function currentDirectoryId(): string | undefined {
+    // 智能视图没有隐含的物理目录。新建后导航范围也回到根目录。
+    if (smartView.value) filterDirectoryId.value = null
     return filterDirectoryId.value ?? undefined
   }
 
@@ -782,6 +805,7 @@ export const useNoteStore = defineStore('note', () => {
     const newNote: Note = {
       id: crypto.randomUUID(),
       title: 'New Note',
+      titleSource: 'firstLine',
       content: '',
       createdAt: now,
       updatedAt: now,
@@ -804,6 +828,7 @@ export const useNoteStore = defineStore('note', () => {
     const newNote: Note = {
       id: crypto.randomUUID(),
       title: 'New Note',
+      titleSource: 'firstLine',
       content: '',
       createdAt: now,
       updatedAt: now,
@@ -827,6 +852,7 @@ export const useNoteStore = defineStore('note', () => {
     const newNote: Note = {
       id: crypto.randomUUID(),
       title: 'New Note',
+      titleSource: 'firstLine',
       content: '',
       createdAt: now,
       updatedAt: now,
@@ -860,6 +886,7 @@ export const useNoteStore = defineStore('note', () => {
     const newNote: Note = {
       id: crypto.randomUUID(),
       title: 'New Note',
+      titleSource: 'firstLine',
       content: '',
       createdAt: now,
       updatedAt: now,
@@ -893,6 +920,7 @@ export const useNoteStore = defineStore('note', () => {
     const newNote: Note = {
       id: crypto.randomUUID(),
       title: title,
+      titleSource: 'manual',
       content: content,
       createdAt: now,
       updatedAt: now,
@@ -918,47 +946,24 @@ export const useNoteStore = defineStore('note', () => {
     return newNote
   }
 
-  /**
-   * 笔记改名后，把其它笔记里指向旧标题的 [[旧标题]] 一起改成新标题，
-   * 双向链接不会因为改名而断掉。
-   */
-  function rewriteIncomingLinks(fromTitle: string, toTitle: string, excludeId: string) {
-    const from = (fromTitle || '').trim()
-    const to = (toTitle || '').trim()
-    if (!from || !to || from === to) return
-
-    for (const other of notes.value) {
-      if (other.id === excludeId || other.trashedAt) continue
-      const next = replaceWikiLinkTitle(other.content, from, to)
-      if (next !== other.content) {
-        other.content = next
-        other.updatedAt = Date.now()
-        scheduleSave(other)
-      }
-    }
-  }
-
   function updateNote(id: string, updates: Partial<Omit<Note, 'id' | 'createdAt'>>) {
     const index = notes.value.findIndex(n => n.id === id)
     if (index !== -1) {
       const note = notes.value[index]
       // 加载失败的笔记正文不可信（可能是占位空串）：拒绝任何正文写入，等待重试读取成功
-      if (note.loadError && updates.content !== undefined) return
-      const previousTitle = note.title
-      // 原地更新字段而非替换数组元素，避免每次内容变化都触发所有依赖 notes 的计算属性重算
+      if ((note.loadError || note.isLocked) && updates.content !== undefined) return
+      const changed = updates.content !== undefined && note.content !== updates.content
+      if (!changed && updates.content !== undefined && Object.keys(updates).length === 1) return
       Object.assign(note, updates, { updatedAt: Date.now() })
-      // Update title if content changed（含清空：'' 也要重新算标题）
-      if (updates.content !== undefined) {
-        const nextTitle = extractTitle(updates.content)
-        if (nextTitle && nextTitle !== note.title) {
-          note.title = nextTitle
-          rewriteIncomingLinks(previousTitle, nextTitle, id)
-        } else if (!nextTitle) {
-          note.title = ''
-        }
+      if (changed) {
+        note.aiAnalysis = undefined
+        note.rejectedGroups = undefined
+        note.ignoredGroup = undefined
+        note.groupSuggestion = undefined
+        note.suggestedGroup = undefined
+        if (note.titleSource === 'firstLine') note.title = extractTitle(note.content)
+        organization.draftChanged(note)
       }
-
-      // Schedule save to iCloud (debounced)
       scheduleSave(note)
     }
   }
@@ -1033,8 +1038,7 @@ export const useNoteStore = defineStore('note', () => {
       const fileName = noteFile(note)
       const desired = uniqueFileName(note.directoryId, fileName, note.id)
       try {
-        await fs.moveNoteFile(fileName, fromRel, toRel, desired)
-        note.fileName = desired
+        note.fileName = await fs.moveNoteFile(fileName, fromRel, toRel, desired)
       } catch (e) {
         // 文件没搬过来 = 这条笔记还躺在原处，内存退回恢复前，不能报「恢复成功」
         note.directoryId = prev.directoryId
@@ -1046,6 +1050,22 @@ export const useNoteStore = defineStore('note', () => {
         showHint(i18n.global.t('trash.restoreFailed', { reason: msg }))
         return
       }
+    }
+    // 回收期间被删除的虚拟分组不能因恢复笔记而被重建。
+    const resolvedGroup = (note.groupId ? organization.findGroupById(note.groupId) : undefined)
+      ?? (note.smartGroup ? organization.existingGroupRecord(note.smartGroup) : undefined)
+    if (resolvedGroup) {
+      note.groupId = resolvedGroup.id
+      note.smartGroup = resolvedGroup.name
+    } else if (note.groupId || note.smartGroup) {
+      note.groupId = undefined
+      note.smartGroup = undefined
+      note.groupSource = undefined
+      note.groupReason = undefined
+      note.groupLock = undefined
+      note.groupManual = undefined
+      note.groupSuggestion = undefined
+      note.suggestedGroup = undefined
     }
     await persistMetadataNow()
   }
@@ -1431,6 +1451,7 @@ export const useNoteStore = defineStore('note', () => {
     if (!note) return false
     try {
       const content = await fs.readNote(noteFile(note), dirRelPath(note.directoryId))
+      note.aiAnalysis = await readAnalysis(note.aiAnalysis, content)
       note.content = content
       delete note.loadError
       // 通知编辑器：正文已恢复，必须同步 store 最新内容并重建实例，避免残留空串写回
@@ -1443,35 +1464,73 @@ export const useNoteStore = defineStore('note', () => {
     }
   }
 
-  async function renameNoteFile(noteId: string, rawName: string): Promise<boolean> {
-    const note = notes.value.find(n => n.id === noteId)
-    if (!note || note.loadError) return false
-    const trimmed = String(rawName ?? '').replace(/\.md$/i, '').trim()
-    if (!trimmed) return false
-    const stem = sanitizePathSegment(trimmed)
-    const dir = dirRelPath(note.directoryId) ?? null
-    const from = noteFile(note)
-    if (stem === from.replace(/\.md$/i, '')) return true
-    const desired = uniqueFileName(note.directoryId, `${stem}.md`, note.id)
-    try {
-      await fs.moveNoteFile(from, dir, dir, desired)
-    } catch (err) {
-      console.error('[rename-note] 重命名文件失败:', err)
+  // 走同一保存队列，切换空间必须等文件改名和索引写完；命名不写 Markdown。
+  async function renameNoteFile(noteId: string, rawName: string | null, patch?: OrganizationPatch, valid = () => true): Promise<boolean> {
+    const note = activeNotes.value.find(n => n.id === noteId)
+    const trimmed = rawName?.trim().replace(/\.md$/i, '').trim()
+    if (!note || note.isLocked || note.loadError) return false
+    if (rawName !== null && (!trimmed || isSensitive(trimmed))) {
+      showHint('请使用非空且不含敏感信息的名称。')
       return false
     }
-    note.fileName = desired
-    note.content = replaceTitleLine(note.content, stem)
-    note.title = extractTitle(note.content)
-    note.updatedAt = Date.now()
-    // 标题行改过了，把新内容写进改名后的文件
+    await flushPendingSave()
+    if (saveRunning || saveError.value || !valid() || !activeNotes.value.includes(note)
+      || note.isLocked || note.loadError || !note.fileName || useWorkspaceStore().switching) return false
+    const from = note.fileName
+    const desired = trimmed ? uniqueFileName(note.directoryId, fileNameForTitle(trimmed), note.id) : from
+    const dir = dirRelPath(note.directoryId) ?? null
+    let applied = false
+    saveRunning = (async () => {
+      if (patch && (await fs.readNote(from, dir ?? undefined) !== note.content || !valid())) return
+      const actual = from === desired ? from : await fs.moveNoteFile(from, dir, dir, desired)
+      note.fileName = actual
+      if (!valid() || note.isLocked || note.trashedAt) {
+        if (actual !== from) note.fileName = await fs.moveNoteFile(actual, dir, dir, from)
+        await persistMetadataNow()
+        return
+      }
+      if (trimmed) {
+        const title = actual.replace(/\.md$/i, '')
+        if (note.title && title !== note.title && !isSensitive(note.title)) {
+          note.aliases = [...new Set([...(note.aliases ?? []), note.title])].filter(name => name !== title)
+        }
+        note.title = title
+        note.titleSource = patch?.titleSource ?? 'manual'
+        note.updatedAt = Date.now()
+      }
+      // 新组在文件和编辑快照验证后才创建，关闭预览或请求过期均无副作用。
+      if (patch?.groupManual && patch.smartGroup) {
+        let group = organization.existingGroupRecord(patch.smartGroup)
+        if (!group) {
+          organization.createSmartGroup(patch.smartGroup, { source: 'ai' })
+          group = organization.existingGroupRecord(patch.smartGroup)
+        }
+        if (group) {
+          patch.groupId = group.id
+          patch.smartGroup = group.name
+          if (patch.aiAnalysis && patch.aiAnalysis.group === group.name) {
+            patch.aiAnalysis.groupId = group.id
+          }
+        }
+      }
+      if (patch) Object.assign(note, patch)
+      await persistMetadataNow()
+      emitNoteSaved(note.fileName, dir)
+      applied = !saveError.value
+    })().catch(() => showHint('改名失败，未覆盖同名文件。请检查文件状态。'))
     try {
-      await fs.writeNote(desired, note.content, dir ?? undefined)
-    } catch (err) {
-      console.error('[rename-note] 写入内容失败:', err)
+      await saveRunning
+      return applied
+    } finally {
+      saveRunning = null
     }
-    await persistMetadataNow()
-    return true
   }
+
+  const usage = useNoteUsage(activeNotes, currentNoteId)
+  const organization = useNoteOrganization(activeNotes, currentNoteId, async () => {
+    await flushPendingSave()
+    if (saveError.value) throw new Error('请先解决保存错误，再整理笔记。')
+  }, renameNoteFile, showHint, () => scheduleSave())
 
   /**
    * Move a note to a directory (also moves the file on filesystem)
@@ -1495,8 +1554,7 @@ export const useNoteStore = defineStore('note', () => {
       const desired = uniqueFileName(directoryId, fileName, note.id)
       // Move the actual file on the filesystem
       try {
-        await fs.moveNoteFile(fileName, fromRel, toRel, desired)
-        note.fileName = desired
+        note.fileName = await fs.moveNoteFile(fileName, fromRel, toRel, desired)
       } catch (e) {
         // 搬运失败：内存必须退回原目录 / 原文件名，否则界面显示「已移动」、磁盘还在老地方
         console.error(`[move-note] 移动笔记失败（${fromRel ?? '(root)'} -> ${toRel ?? '(root)'}），已回滚内存状态:`, e)
@@ -1593,6 +1651,8 @@ export const useNoteStore = defineStore('note', () => {
   }
 
   return {
+    ...usage,
+    ...organization,
     // State
     notes,
     currentNoteId,
@@ -1607,6 +1667,7 @@ export const useNoteStore = defineStore('note', () => {
     filterDirectoryId,
     deletingNoteId,
     navDirection,
+    smartView,
     // Getters
     currentNote,
     currentIndex,

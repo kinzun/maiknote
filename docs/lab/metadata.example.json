@@ -1,0 +1,45 @@
+{
+  "version": 2,
+  "smartGroups": [
+    "服务器运维",
+    "数据库"
+  ],
+  "notes": [
+    {
+      "id": "sample",
+      "title": "Linux 默认路由恢复与 Redis 清理",
+      "titleSource": "ai",
+      "aiAnalysis": {
+        "version": 1,
+        "contentHash": "7a46fe8acf70dc4f917785f2135751db3bc8dec940c5f6d4eaa1f33606308005",
+        "model": "deepseek-flash",
+        "analyzedAt": 1798613383390,
+        "rulesHash": "859e3ce5d5c891eb5d4e62ab8a87095300437414c3c38226ebf6e8719bb3f6ca",
+        "topics": [
+          "调整 Linux 默认路由以恢复网络",
+          "清理 Redis 本地测试数据并记录方法"
+        ],
+        "group": "服务器运维",
+        "reason": "涵盖 Linux 网络恢复与 Redis 维护"
+      },
+      "aliases": [
+        "测试案例"
+      ],
+      "smartGroup": "服务器运维",
+      "noteType": "日常备忘",
+      "createdAt": 1,
+      "updatedAt": 1798613383391,
+      "tags": [
+        "Linux",
+        "默认路由",
+        "网络恢复",
+        "Redis",
+        "测试数据清理",
+        "运维"
+      ],
+      "isPinned": false,
+      "isLocked": false,
+      "fileName": "Linux 默认路由恢复与 Redis 清理.md"
+    }
+  ]
+}

@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "MaikNote",
+  "productName": "MaikNote Lab",
   "version": "0.15.8",
-  "identifier": "com.april.maiknote",
+  "identifier": "com.kinzun.maiknote.lab",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "MaikNote",
+        "title": "MaikNote Lab",
         "width": 600,
         "height": 400,
         "minWidth": 600,
@@ -70,7 +70,7 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "createUpdaterArtifacts": true,
+    "createUpdaterArtifacts": false,
     "resources": {
       "../.agents/skills/maiknote-guide": "skills/maiknote-guide",
       "icons/logos/*.icns": "logos/"

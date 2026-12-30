@@ -137,6 +137,7 @@ export function useShortcuts(onOpenSettings?: () => void, onOpenSearch?: () => v
     // 上一个目录
     if (matchesShortcut(e, shortcuts.prevDirectory)) {
       e.preventDefault()
+      noteStore.smartView = false
       noteStore.setFilterDirectory(directoryStore.getAdjacentDirectoryId('prev'))
       return
     }
@@ -144,6 +145,7 @@ export function useShortcuts(onOpenSettings?: () => void, onOpenSearch?: () => v
     // 下一个目录
     if (matchesShortcut(e, shortcuts.nextDirectory)) {
       e.preventDefault()
+      noteStore.smartView = false
       noteStore.setFilterDirectory(directoryStore.getAdjacentDirectoryId('next'))
       return
     }

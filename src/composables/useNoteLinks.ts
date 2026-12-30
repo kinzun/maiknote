@@ -79,7 +79,9 @@ export function findNoteByTitle(notes: Note[], title: string): Note | null {
   if (!key) return null
 
   const active = notes.filter(n => !n.trashedAt)
-  return active.find(n => normalizeLinkTitle(n.title) === key) ?? null
+  return active.find(n => normalizeLinkTitle(n.title) === key)
+    ?? active.find(n => n.aliases?.some(name => normalizeLinkTitle(name) === key))
+    ?? null
 }
 
 /** 引用所在行的摘要，用于反向链接面板 */
@@ -107,6 +109,13 @@ export function buildBacklinkIndex(notes: Note[]): Map<string, BacklinkEntry[]> 
   for (const note of active) {
     const key = normalizeLinkTitle(note.title)
     if (key && !byTitle.has(key)) byTitle.set(key, note)
+  }
+
+  for (const note of active) {
+    for (const name of note.aliases ?? []) {
+      const key = normalizeLinkTitle(name)
+      if (key && !byTitle.has(key)) byTitle.set(key, note)
+    }
   }
 
   const index = new Map<string, BacklinkEntry[]>()

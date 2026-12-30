@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, toRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { confirmAction } from '@/composables/useConfirm'
-import { useNoteStore } from '@/stores/noteStore'
+import { isNoteEmpty, useNoteStore } from '@/stores/noteStore'
 import { useDesktopNotes } from '@/composables/useDesktopNotes'
 import { useDirectoryStore } from '@/stores/directoryStore'
 import { useSettingStore } from '@/stores/settingStore'
@@ -14,9 +14,12 @@ import { TREE_DARK_COLORS, TREE_LIGHT_COLORS } from '@/utils/treeColors'
 import { SIDEBAR_DARK_PRESETS, SIDEBAR_LIGHT_PRESETS, isCustomSidebarColor } from '@/utils/sidebarColors'
 import { useWorkspaceTransfer } from '@/composables/useWorkspaceTransfer'
 import WorkspaceTransferDialog from '@/components/Sidebar/WorkspaceTransferDialog.vue'
+import TopicEditDialog from '@/components/Sidebar/TopicEditDialog.vue'
+import TopicReviewDialog from '@/components/Sidebar/TopicReviewDialog.vue'
 import WorkspaceSwitcher from '@/components/Sidebar/WorkspaceSwitcher.vue'
 import ContributionGraph from '@/components/Sidebar/ContributionGraph.vue'
 import VersionHistoryDialog from '@/components/Sidebar/VersionHistoryDialog.vue'
+import { groupKey, NOTE_TYPES } from '@/utils/smartOrganize'
 import { directoryRelPath, fileNameForTitle } from '@/utils/notePath'
 import { useWorkspaceStore } from '@/stores/workspaceStore'
 import { useWebdavStore } from '@/stores/webdavStore'
@@ -55,7 +58,8 @@ const treeFontScale = computed(() => {
 const titleBarAlwaysVisible = computed(
   () => settingStore.settings.alwaysOnTop || settingStore.settings.titleBarBehavior === 'always-show'
 )
-const { t } = useI18n()
+const { t, locale } = useI18n()
+const organizeLabel = computed(() => locale.value === 'zh-CN' ? 'AI 智能整理' : 'Organize with AI')
 
 const { isDark } = useTheme()
 const treeColors = computed(() => (isDark() ? TREE_DARK_COLORS : TREE_LIGHT_COLORS))
@@ -128,9 +132,9 @@ const ROOT_EXPANDED_KEY = 'fileTree.rootExpanded'
 
 // ---------- 展开状态 ----------
 
-function loadExpanded(): Set<string> {
+function loadExpanded(key = EXPANDED_KEY): Set<string> {
   try {
-    const raw = localStorage.getItem(EXPANDED_KEY)
+    const raw = localStorage.getItem(key)
     if (raw) return new Set<string>(JSON.parse(raw) as string[])
   } catch {
     // 忽略损坏的本地数据
@@ -159,6 +163,134 @@ watch(pinnedExpanded, (value) => {
 
 function togglePinned() {
   pinnedExpanded.value = !pinnedExpanded.value
+}
+
+// 智能分组只引用笔记，真实位置和文件夹展开状态保留在文件夹视图。
+const zh = computed(() => locale.value === 'zh-CN')
+const enabled = computed(() => settingStore.settings.smartOrganizeEnabled)
+const smart = toRef(noteStore, 'smartView')
+const typeFilter = ref('')
+const topicEditor = ref<Note | string | null>(null)
+const showSuggestions = ref(false)
+const treeBody = ref<HTMLElement>()
+const VIRTUAL_EXPANDED_KEY = 'fileTree.virtualExpanded'
+const expandedVirtual = ref(loadExpanded(VIRTUAL_EXPANDED_KEY))
+
+function toggleVirtual(key: string) {
+  const expanded = expandedVirtual.value
+  if (expanded.has(key)) expanded.delete(key)
+  else expanded.add(key)
+  localStorage.setItem(VIRTUAL_EXPANDED_KEY, JSON.stringify([...expanded]))
+}
+
+function revealGroup(group: string) {
+  const key = 'group:' + group
+  if (!expandedVirtual.value.has(key)) toggleVirtual(key)
+}
+
+watch(smart, () => {
+  typeFilter.value = ''
+  showSuggestions.value = false
+  if (treeBody.value) treeBody.value.scrollTop = 0
+}, { flush: 'sync' })
+
+watch([enabled, () => workspaceStore.currentId], () => {
+  typeFilter.value = ''
+  topicEditor.value = null
+  showSuggestions.value = false
+  closeContextMenu()
+})
+
+watch([smart, () => noteStore.currentNoteId, () => noteStore.currentNote?.smartGroup], () => {
+  const note = noteStore.currentNote
+  if (!smart.value || !note) return
+  if (typeFilter.value && note.noteType !== typeFilter.value) typeFilter.value = ''
+  revealGroup(note.smartGroup ?? '')
+  if (treeBody.value) {
+    nextTick(() => treeBody.value?.querySelector('.nested.active')?.scrollIntoView({ block: 'nearest' }))
+  }
+}, { immediate: true })
+
+const typeIcons: Record<string, string> = {
+  提示词: 'i-mdi-creation', 技术命令: 'i-mdi-console', 项目记录: 'i-mdi-clipboard-text-outline', 日常备忘: 'i-mdi-note-text-outline',
+}
+
+function matchesType(note: Note) {
+  return !typeFilter.value || note.noteType === typeFilter.value
+}
+
+const pinned = computed(() => noteStore.allPinnedNotes.filter(matchesType))
+
+interface Section { key: string; label: string; icon: string; notes: Note[]; group?: string }
+const virtualSections = computed(() => {
+  if (!enabled.value) return []
+  const sections: Section[] = [
+    { key: 'recent', label: zh.value ? '最近使用' : 'Recent', icon: 'i-mdi-history', notes: noteStore.recentNotes.filter(matchesType) },
+    { key: 'frequent', label: zh.value ? '经常使用' : 'Frequent', icon: 'i-mdi-trending-up', notes: noteStore.frequentNotes.filter(matchesType) },
+  ].filter(section => section.notes.length)
+  if (!smart.value) return sections
+
+  const groups = new Map<string, Note[]>(['', ...noteStore.smartGroups].map(name => [name, []]))
+  for (const note of noteStore.activeNotes) {
+    if (!matchesType(note)) continue
+    const bucket = groups.get(note.smartGroup ?? '') ?? groups.get('')!
+    bucket.push(note)
+  }
+  for (const [group, notes] of groups) {
+    if (group && typeFilter.value && !notes.length) continue
+    // 已分组内按展示标题中文序聚拢，让同一前缀（如「决策分析｜...」）的系列笔记自动紧挨排在一起
+    const ordered = group
+      ? notes.slice().sort((a, b) => smartLabel(a, group).localeCompare(smartLabel(b, group), 'zh-CN'))
+      : notes
+    sections.push({
+      key: 'group:' + group, group, notes: ordered,
+      label: group || (zh.value ? '待整理' : 'Inbox'),
+      icon: group ? 'i-mdi-folder-outline' : 'i-mdi-inbox-outline',
+    })
+  }
+  return sections
+})
+
+function smartLabel(note: Note, group?: string) {
+  const title = noteLabel(note)
+  if (!group) return title
+  const parts = title.match(/^([^｜|]+)[｜|](.+)$/)
+  return parts && groupKey(group) === groupKey(parts[1]) ? parts[2].trim() || title : title
+}
+
+function editTopic(target: Note | string) {
+  closeContextMenu()
+  if (typeof target !== 'string' && (target.isLocked || target.loadError)) return
+  topicEditor.value = target
+}
+
+function showTopic(group: string) {
+  typeFilter.value = ''
+  revealGroup(group)
+  nextTick(() => {
+    const rows = treeBody.value?.querySelectorAll<HTMLElement>('.section-head[data-topic]')
+    if (rows) Array.from(rows).find(row => row.dataset.topic === group)?.scrollIntoView({ block: 'nearest' })
+  })
+}
+
+async function deleteTopic(group: string) {
+  closeContextMenu()
+  const workspace = workspaceStore.currentId
+  const count = noteStore.activeNotes.filter(n => n.smartGroup === group).length
+  const confirmed = await confirmAction({
+    title: zh.value ? `删除分组「${group}」？` : `Delete group “${group}”?`,
+    message: zh.value
+      ? (count ? `${count} 篇笔记将回到待整理，包括手动分组的笔记。` : '') + '原文件夹和文件保持不变。'
+      : (count ? `${count} notes will return to the inbox, including manually grouped ones. ` : '') + 'Folders and files stay in place.',
+    confirmText: t('common.delete'),
+  })
+  if (confirmed && smart.value && workspace === workspaceStore.currentId && noteStore.deleteSmartGroup(group) && count) showTopic('')
+}
+
+function createInboxNote() {
+  typeFilter.value = ''
+  revealGroup('')
+  void createNoteIn(null)
 }
 
 /** 收藏区里显示笔记所在的目录路径，避免和目录里的同名笔记混淆 */
@@ -499,6 +631,7 @@ async function createNoteIn(dirId: string | null) {
 // ---------- 右键菜单 ----------
 
 type ContextTarget =
+  | { type: 'topic'; group: string }
   | { type: 'root' }
   | { type: 'blank' }
   | { type: 'dir'; dir: Directory }
@@ -518,8 +651,8 @@ function openContextMenu(e: MouseEvent, target: ContextTarget) {
     openNote(target.note)
   }
   const menuWidth = 176
-  // 笔记 / 目录菜单多了跨空间搬运两项，估高调大，避免贴窗口底部时被裁掉
-  const menuHeight = target.type === 'note' || target.type === 'dir' ? 240 : 150
+  const noteMenuHeight = enabled.value ? 280 : 240
+  const menuHeight = (target.type === 'note' ? noteMenuHeight : target.type === 'dir' ? 240 : 150) * treeFontScale.value
   const x = Math.max(6, Math.min(e.clientX, window.innerWidth - menuWidth - 8))
   const y = Math.max(6, Math.min(e.clientY, window.innerHeight - menuHeight - 8))
   ctxMenu.value = { x, y, target }
@@ -537,6 +670,11 @@ function openBlankContextMenu(e: MouseEvent) {
 }
 
 const ctxTarget = computed<ContextTarget | null>(() => ctxMenu.value?.target ?? null)
+const topicBlocked = computed(() => {
+  const target = ctxTarget.value
+  return target?.type === 'topic' && noteStore.activeNotes.some(n =>
+    n.smartGroup === target.group && (n.isLocked || n.loadError))
+})
 const ctxDir = computed<Directory | null>(() => {
   const target = ctxTarget.value
   return target?.type === 'dir' ? target.dir : null
@@ -600,6 +738,15 @@ function ctxTogglePin() {
   const note = ctxNote.value
   closeContextMenu()
   if (note) noteStore.togglePin(note.id)
+}
+
+function canOrganize(note: Note | null) {
+  return !!note && !note.isLocked && !note.loadError && !isNoteEmpty(note)
+}
+
+function organize(note: Note | null) {
+  closeContextMenu()
+  if (note && canOrganize(note)) noteStore.requestOrganize(note.id)
 }
 
 function ctxMoveToRoot() {
@@ -838,15 +985,19 @@ const dragNoteId = ref<string | null>(null)
 const dragOverDirId = ref<string | null>(null)
 const dragOverNoteId = ref<string | null>(null)
 const dragOverRoot = ref(false)
+const dragOverTopic = ref<string | null>(null)
+let scrollFrame = 0
 const dragOverPos = ref<'before' | 'after' | 'into'>('before')
 const dragGhost = ref<{ x: number; y: number; label: string; isDir: boolean } | null>(null)
 
 // 松手后浏览器还会补发一次 click，用它把这次点击吞掉，免得误打开笔记
 let suppressClick = false
-let dragOrigin: { mode: 'note' | 'dir'; id: string; label: string; x: number; y: number } | null = null
+let dragOrigin: { mode: 'note' | 'dir' | 'topic'; id: string; label: string; x: number; y: number } | null = null
 let dragging = false
 
 function resetDrag() {
+  dragOverTopic.value = null
+  cancelAnimationFrame(scrollFrame)
   dragDirId.value = null
   dragNoteId.value = null
   dragOverDirId.value = null
@@ -859,11 +1010,23 @@ function resetDrag() {
 function detachDragListeners() {
   window.removeEventListener('pointermove', onDragMove)
   window.removeEventListener('pointerup', onDragEnd)
-  window.removeEventListener('pointercancel', onDragEnd)
+  window.removeEventListener('pointercancel', cancelDrag)
+  window.removeEventListener('blur', cancelDrag)
   document.body.style.userSelect = ''
 }
 
-function beginDrag(e: PointerEvent, mode: 'note' | 'dir', id: string, label: string) {
+function cancelDrag() {
+  if (!dragOrigin) return
+  dragOrigin = null
+  dragging = false
+  detachDragListeners()
+  resetDrag()
+}
+
+watch([smart, () => workspaceStore.currentId], cancelDrag)
+onBeforeUnmount(cancelDrag)
+
+function beginDrag(e: PointerEvent, mode: 'note' | 'dir' | 'topic', id: string, label: string) {
   if (e.button !== 0) return
   if (mode === 'dir' && renamingId.value === id) return
   const target = e.target as HTMLElement | null
@@ -873,7 +1036,8 @@ function beginDrag(e: PointerEvent, mode: 'note' | 'dir', id: string, label: str
   dragging = false
   window.addEventListener('pointermove', onDragMove)
   window.addEventListener('pointerup', onDragEnd)
-  window.addEventListener('pointercancel', onDragEnd)
+  window.addEventListener('pointercancel', cancelDrag)
+  window.addEventListener('blur', cancelDrag)
 }
 
 function onDragMove(e: PointerEvent) {
@@ -883,7 +1047,7 @@ function onDragMove(e: PointerEvent) {
   if (!dragging) {
     dragging = true
     document.body.style.userSelect = 'none'
-    if (origin.mode === 'note') {
+    if (origin.mode !== 'dir') {
       dragNoteId.value = origin.id
     } else {
       dragDirId.value = origin.id
@@ -896,6 +1060,23 @@ function onDragMove(e: PointerEvent) {
   dragOverDirId.value = null
   dragOverNoteId.value = null
   const under = document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null
+
+  if (origin.mode === 'topic') {
+    dragOverTopic.value = under?.closest<HTMLElement>('[data-topic]')?.dataset.topic ?? null
+    // 窄窗口里主题可能跨几屏，按住指针在边缘继续滚动。
+    cancelAnimationFrame(scrollFrame)
+    const tree = treeBody.value
+    if (tree && tree.contains(under)) {
+      const rect = tree.getBoundingClientRect()
+      const dy = e.clientY < rect.top + 20 ? -5 : e.clientY > rect.bottom - 20 ? 5 : 0
+      const previous = tree.scrollTop
+      if (dy) {
+        tree.scrollTop += dy
+        if (previous !== tree.scrollTop) scrollFrame = requestAnimationFrame(() => onDragMove(e))
+      }
+    }
+    return
+  }
 
   if (under?.closest('[data-root-drop]')) {
     dragOverRoot.value = true
@@ -938,22 +1119,28 @@ function onDragMove(e: PointerEvent) {
 async function onDragEnd() {
   const origin = dragOrigin
   const moved = dragging
+  const topic = dragOverTopic.value
   const overDirId = dragOverDirId.value
   const overNoteId = dragOverNoteId.value
   const overRoot = dragOverRoot.value
   const position = dragOverPos.value
   const targetParent = overDirId ? directoryStore.getDirectory(overDirId) : null
 
-  dragOrigin = null
-  dragging = false
-  detachDragListeners()
-  resetDrag()
+  cancelDrag()
   if (!origin || !moved) return
 
   suppressClick = true
   setTimeout(() => {
     suppressClick = false
   }, 0)
+
+  if (origin.mode === 'topic') {
+    const note = noteStore.activeNotes.find(n => n.id === origin.id)
+    if (note && topic !== null && topic !== (note.smartGroup ?? '') && noteStore.setSmartGroup(note.id, topic)) {
+      revealGroup(topic)
+    }
+    return
+  }
 
   if (origin.mode === 'note') {
     if (overNoteId && position !== 'into') {
@@ -1045,6 +1232,7 @@ function onGlobalPointerDown(e: PointerEvent) {
 }
 
 function onGlobalKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && dragOrigin) cancelDrag()
   if (e.key === 'Escape' && sidebarColorPopOpen.value) {
     sidebarColorPopOpen.value = false
   }
@@ -1077,11 +1265,26 @@ onBeforeUnmount(() => {
         :size="16"
       />
       <WorkspaceSwitcher class="tree-head-ws" />
+      <button
+        v-if="enabled"
+        class="icon-btn"
+        :title="organizeLabel"
+        :aria-label="organizeLabel"
+        :disabled="!canOrganize(noteStore.currentNote)"
+        @click="organize(noteStore.currentNote)"
+      >
+        <i class="i-mdi-creation"></i>
+      </button>
     </header>
 
-    <div class="tree-body" @contextmenu="openBlankContextMenu">
+    <div v-if="enabled" class="view-switch" role="group" :aria-label="zh ? '侧栏视图' : 'Sidebar view'">
+      <button :aria-pressed="smart" @click="smart = true">{{ zh ? '智能整理' : 'Smart' }}</button>
+      <button :aria-pressed="!smart" @click="smart = false">{{ zh ? '文件夹' : 'Folders' }}</button>
+    </div>
+
+    <div ref="treeBody" class="tree-body" @contextmenu="openBlankContextMenu">
       <!-- 收藏区：所有目录下的收藏笔记都固定显示在这里，不受目录展开/当前目录影响 -->
-      <template v-if="settingStore.settings.fileTreePinnedSection !== false && noteStore.allPinnedNotes.length">
+      <template v-if="settingStore.settings.fileTreePinnedSection !== false && pinned.length">
         <div
           class="tree-row pinned-head"
           @click="togglePinned"
@@ -1091,11 +1294,11 @@ onBeforeUnmount(() => {
           </span>
           <i class="i-mdi-star row-icon"></i>
           <span class="row-label">{{ $t('fileTree.pinnedSection') }}</span>
-          <span class="row-count">{{ noteStore.allPinnedNotes.length }}</span>
+          <span class="row-count">{{ pinned.length }}</span>
         </div>
         <template v-if="pinnedExpanded">
           <div
-            v-for="note in noteStore.allPinnedNotes"
+            v-for="note in pinned"
             :key="`pinned:${note.id}`"
             class="tree-row note-row pinned-note-row"
             :class="{ active: note.id === noteStore.currentNoteId, dragging: dragNoteId === note.id }"
@@ -1103,7 +1306,7 @@ onBeforeUnmount(() => {
             :title="`${noteLabel(note)}\n${noteDirLabel(note)}`"
             @click="openNote(note)"
             @contextmenu="openContextMenu($event, { type: 'note', note })"
-            @pointerdown="beginDrag($event, 'note', note.id, noteLabel(note))"
+            @pointerdown="(!smart || (!note.isLocked && !note.loadError)) && beginDrag($event, smart ? 'topic' : 'note', note.id, noteLabel(note))"
           >
             <span class="row-toggle placeholder"></span>
             <i class="i-mdi-file-document-outline row-icon" :style="rowColorStyle(note.color)"></i>
@@ -1125,6 +1328,88 @@ onBeforeUnmount(() => {
         <div class="pinned-divider"></div>
       </template>
 
+      <template v-for="section in virtualSections" :key="section.key">
+        <template v-if="section.group === ''">
+          <div class="topic-tools">
+            <select v-model="typeFilter" :aria-label="zh ? '按内容类型筛选' : 'Filter by type'">
+              <option value="">{{ zh ? '全部类型' : 'All types' }}</option>
+              <option v-for="kind in NOTE_TYPES" :key="kind">{{ kind }}</option>
+            </select>
+            <button :disabled="!noteStore.activeNotes.length" @click="noteStore.requestTopicReview()">
+              <i class="i-mdi-auto-fix"></i>{{ zh ? '整理全部' : 'Organize all' }}
+            </button>
+            <button class="icon-btn" :title="zh ? '新建分组' : 'New group'" :aria-label="zh ? '新建分组' : 'New group'" @click="editTopic('')">
+              <i class="i-mdi-plus"></i>
+            </button>
+          </div>
+          <button v-if="noteStore.groupSuggestions.length" class="tree-row suggestions" @click="showSuggestions = true">
+            <i class="i-mdi-lightbulb-outline row-icon"></i>
+            <span class="row-label">{{ zh ? 'AI 分组建议' : 'AI suggestions' }}</span>
+            <span class="row-count">{{ noteStore.groupSuggestions.length }}</span>
+          </button>
+        </template>
+        <div
+          class="section-head"
+          :data-topic="section.group"
+          :class="{ 'drop-into': section.group === dragOverTopic }"
+          @contextmenu="section.group && openContextMenu($event, { type: 'topic', group: section.group })"
+        >
+          <button
+            class="tree-row virtual-head"
+            :class="{ 'topic-head': !!section.group, inbox: section.group === '' }"
+            :aria-expanded="expandedVirtual.has(section.key)"
+            :title="section.label"
+            @click="!suppressClick && toggleVirtual(section.key)"
+            @keydown.f2.prevent="section.group && editTopic(section.group)"
+          >
+            <span class="row-toggle">
+              <i class="i-mdi-chevron-right" :class="{ expanded: expandedVirtual.has(section.key) }"></i>
+            </span>
+            <i class="row-icon" :class="section.icon"></i>
+            <span class="row-label">{{ section.label }}</span>
+            <span class="row-count">{{ section.notes.length }}</span>
+          </button>
+          <button
+            v-if="section.group === ''" class="icon-btn"
+            :title="$t('fileTree.newNote')" :aria-label="$t('fileTree.newNote')"
+            @click="createInboxNote"
+          ><i class="i-mdi-plus"></i></button>
+          <button
+            v-else-if="section.group" class="icon-btn topic-edit"
+            :title="zh ? '重命名分组' : 'Rename group'"
+            :aria-label="(zh ? '重命名分组 ' : 'Rename group ') + section.label"
+            @click="editTopic(section.group)"
+          ><i class="i-mdi-pencil-outline"></i></button>
+        </div>
+        <template v-if="expandedVirtual.has(section.key)">
+          <button
+            v-for="note in section.notes"
+            :key="note.id"
+            class="tree-row note-row"
+            :class="{ active: note.id === noteStore.currentNoteId, dragging: dragNoteId === note.id, nested: section.group !== undefined }"
+            :data-topic="section.group"
+            :data-smart-note-id="note.id"
+            :aria-current="note.id === noteStore.currentNoteId"
+            :title="[noteLabel(note), note.noteType, noteDirLabel(note)].filter(Boolean).join('\n')"
+            @click="openNote(note)"
+            @contextmenu="openContextMenu($event, { type: 'note', note })"
+            @pointerdown="smart && !note.isLocked && !note.loadError && beginDrag($event, 'topic', note.id, noteLabel(note))"
+            @keydown.f2.prevent="smart && editTopic(note)"
+          >
+            <span class="row-toggle placeholder"></span>
+            <i class="row-icon" :class="typeIcons[note.noteType ?? ''] || 'i-mdi-file-document-outline'" :style="rowColorStyle(note.color)"></i>
+            <span class="row-label" :style="rowColorStyle(note.color)">{{ smartLabel(note, section.group) }}</span>
+            <i v-if="note.groupManual" class="i-mdi-pin-outline" :title="zh ? '已手动分组' : 'Manually grouped'"></i>
+            <i v-if="note.isLocked" class="i-mdi-lock note-lock"></i>
+          </button>
+        </template>
+      </template>
+      <div v-if="typeFilter && !noteStore.activeNotes.some(matchesType)" class="tree-empty">
+        {{ zh ? '此类型暂无笔记' : 'No notes of this type' }}
+      </div>
+
+      <template v-if="!smart">
+      <div v-if="virtualSections.length" class="pinned-divider"></div>
       <!-- 根节点 -->
       <div
         class="tree-row root-row"
@@ -1294,7 +1579,16 @@ onBeforeUnmount(() => {
           {{ $t('trash.diskLeftoversEmpty') }}
         </div>
       </template>
+      </template>
     </div>
+
+    <TopicEditDialog
+      v-if="smart && topicEditor !== null"
+      :target="topicEditor"
+      @applied="showTopic"
+      @close="topicEditor = null"
+    />
+    <TopicReviewDialog v-if="smart && showSuggestions" suggestions @close="showSuggestions = false" @applied="showTopic" />
 
     <!-- 回收站浮层：从侧栏底部往上弹出，不混进文件树 -->
     <Transition name="trash-pop">
@@ -1483,7 +1777,7 @@ onBeforeUnmount(() => {
     <div
       v-if="ctxMenu"
       class="tree-ctx-menu"
-      :style="{ left: `${ctxMenu.x}px`, top: `${ctxMenu.y}px` }"
+      :style="{ left: `${ctxMenu.x}px`, top: `${ctxMenu.y}px`, maxHeight: `calc(100vh - ${ctxMenu.y + 6}px)` }"
       @contextmenu.prevent
     >
       <template v-if="ctxTarget?.type === 'root'">
@@ -1501,12 +1795,24 @@ onBeforeUnmount(() => {
         </button>
       </template>
 
+      <template v-else-if="ctxTarget?.type === 'topic'">
+        <button class="ctx-item" @click="editTopic(ctxTarget.group)">
+          <i class="i-mdi-pencil-outline"></i>
+          <span>{{ zh ? '重命名分组' : 'Rename group' }}</span>
+        </button>
+        <button class="ctx-item danger" :disabled="topicBlocked" @click="deleteTopic(ctxTarget.group)">
+          <i class="i-mdi-delete-outline"></i>
+          <span>{{ zh ? '删除分组' : 'Delete group' }}</span>
+        </button>
+        <p v-if="topicBlocked" class="topic-warning">{{ zh ? '组内有锁定或读取失败的笔记' : 'Contains locked or unreadable notes' }}</p>
+      </template>
+
       <template v-else-if="ctxTarget?.type === 'blank'">
         <button class="ctx-item" @click="ctxNewBlankNote">
           <i class="i-mdi-file-plus-outline"></i>
           <span>{{ $t('fileTree.newNote') }}</span>
         </button>
-        <button class="ctx-item" @click="ctxNewRootDir">
+        <button v-if="!smart" class="ctx-item" @click="ctxNewRootDir">
           <i class="i-mdi-folder-plus-outline"></i>
           <span>{{ $t('dirTree.newDir') }}</span>
         </button>
@@ -1603,6 +1909,14 @@ onBeforeUnmount(() => {
       </template>
 
       <template v-else-if="ctxNote">
+        <button v-if="enabled" class="ctx-item" :disabled="!canOrganize(ctxNote)" @click="organize(ctxNote)">
+          <i class="i-mdi-creation"></i>
+          <span>{{ organizeLabel }}</span>
+        </button>
+        <button v-if="smart" class="ctx-item" :disabled="ctxNote.isLocked || !!ctxNote.loadError" @click="editTopic(ctxNote)">
+          <i class="i-mdi-tag-outline"></i>
+          <span>{{ zh ? '调整分组…' : 'Change group…' }}</span>
+        </button>
         <button class="ctx-item" @click="ctxTogglePin">
           <i :class="ctxNote.isPinned ? 'i-mdi-star' : 'i-mdi-star-outline'"></i>
           <span>{{ ctxNote.isPinned ? $t('fileTree.unpin') : $t('fileTree.pin') }}</span>
@@ -1611,7 +1925,7 @@ onBeforeUnmount(() => {
           <i :class="desktopNotes.isOnDesktop(ctxNote.id) ? 'i-mdi-pin' : 'i-mdi-pin-outline'"></i>
           <span>{{ desktopNotes.isOnDesktop(ctxNote.id) ? $t('titlebar.desktopNoteOn') : $t('notelist.desktop') }}</span>
         </button>
-        <button v-if="ctxNote.directoryId" class="ctx-item" @click="ctxMoveToRoot">
+        <button v-if="!smart && ctxNote.directoryId" class="ctx-item" @click="ctxMoveToRoot">
           <i class="i-mdi-folder-move-outline"></i>
           <span>{{ $t('fileTree.moveToRoot') }}</span>
         </button>
@@ -1768,9 +2082,104 @@ onBeforeUnmount(() => {
   font-size: calc(15px * var(--tree-fs-scale, 1));
 }
 
-.icon-btn:hover {
+.icon-btn:enabled:hover {
   background: color-mix(in srgb, var(--color-text-secondary) 12%, transparent);
   color: var(--color-text);
+}
+
+/* 视图切换 */
+.view-switch, .topic-tools, .section-head {
+  display: flex;
+  align-items: center;
+}
+
+.view-switch {
+  margin: 0 8px 6px;
+  padding: 2px;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--color-text-secondary) 10%, transparent);
+}
+
+.view-switch button {
+  flex: 1;
+  min-width: 0;
+  padding: 3px 0;
+  border-radius: 5px;
+  font-size: clamp(11px, calc(12px * var(--tree-fs-scale)), 14px);
+  white-space: nowrap;
+  color: var(--color-text-secondary);
+}
+
+.view-switch [aria-pressed="true"] {
+  color: var(--color-text);
+  font-weight: 600;
+  background: var(--color-popup-bg);
+  box-shadow: var(--shadow-sm);
+}
+
+.topic-tools {
+  justify-content: space-between;
+  margin: 5px 3px 3px;
+  padding-top: 4px;
+  border-top: 1px solid var(--color-border);
+  font-size: clamp(11px, calc(11.5px * var(--tree-fs-scale)), 13px);
+  color: var(--color-text-secondary);
+}
+
+.topic-tools button, .topic-tools select {
+  min-height: 24px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.topic-tools select {
+  margin-right: auto;
+  font: inherit;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+}
+
+.topic-tools button {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+  color: var(--color-primary);
+}
+.topic-tools .icon-btn { margin-left: 4px; }
+.topic-warning { padding: 4px 8px; font-size: 11px; color: var(--color-text-secondary); }
+
+.suggestions {
+  padding-left: 8px;
+  margin-bottom: 3px;
+  color: var(--color-primary);
+  background: color-mix(in srgb, var(--color-primary) 7%, transparent);
+}
+
+.section-head { position: relative; }
+.section-head .virtual-head { min-width: 0; }
+.section-head .icon-btn { flex-shrink: 0; }
+.topic-head .row-icon { color: var(--tree-folder); }
+.inbox .row-icon { color: var(--color-primary); }
+
+.section-head:not(:hover) .topic-edit:not(:focus-visible) {
+  position: absolute;
+  right: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.section-head.drop-into {
+  background: color-mix(in srgb, var(--color-primary) 14%, transparent);
+  border-radius: 5px;
+  box-shadow: inset 0 0 0 1px var(--color-primary);
+}
+
+.tree-row:focus-visible, .icon-btn:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: -2px;
 }
 
 /* 树区域 */
@@ -1814,6 +2223,19 @@ onBeforeUnmount(() => {
 
 .tree-row:hover {
   background: color-mix(in srgb, var(--color-primary) 9%, transparent);
+}
+
+button.tree-row {
+  width: 100%;
+  text-align: left;
+}
+
+.virtual-head {
+  font-weight: 500;
+}
+
+.tree-row.nested {
+  padding-left: 14px;
 }
 
 .tree-row.active {
@@ -2625,6 +3047,7 @@ onBeforeUnmount(() => {
 /* 右键菜单 */
 .tree-ctx-menu {
   position: fixed;
+  overflow-y: auto;
   z-index: 300;
   min-width: 168px;
   padding: 4px;
@@ -2673,7 +3096,9 @@ onBeforeUnmount(() => {
   background: color-mix(in srgb, #e5484d 14%, transparent);
 }
 
-.ctx-item.disabled {
+.ctx-item.disabled,
+.ctx-item:disabled,
+.icon-btn:disabled {
   opacity: 0.4;
   pointer-events: none;
 }

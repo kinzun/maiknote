@@ -11,6 +11,7 @@ import {
 } from '@/utils/noteLogoPresets'
 import { clampTabSize } from '@/components/Editor/tabInsert'
 import { normalizeHexColor } from '@/utils/noteColorTheme'
+import { DEFAULT_GROUP_PROMPT, DEFAULT_ORGANIZE_PROMPT, PREVIOUS_ORGANIZE_PROMPT } from '@/utils/smartOrganize'
 import {
   SECRET_AI_KEY,
   SECRET_BAIDU_KEY,
@@ -51,7 +52,7 @@ export type PinOffBehavior = 'show' | 'hide'
 
 /** 快捷键默认值（空字符串表示不设置该快捷键） */
 export const DEFAULT_SHORTCUTS: ShortcutSettings = {
-  showMain: 'Option+Cmd+A',
+  showMain: 'Option+Cmd+M',
   prevNote: 'Cmd+[',
   nextNote: 'Cmd+]',
   prevDirectory: 'Option+Cmd+[',
@@ -65,7 +66,7 @@ export const DEFAULT_SHORTCUTS: ShortcutSettings = {
   lock: 'Cmd+L',
   saveSync: 'Cmd+S',
   toggleSource: 'Cmd+/',
-  centerWindow: 'Shift+Option+Cmd+A',
+  centerWindow: 'Shift+Option+Cmd+M',
   toggleSidebar: 'Cmd+\\',
   edgePanel: '',
 }
@@ -105,7 +106,7 @@ export type UpdateCheckFrequency = 'daily' | 'weekly' | 'never'
 
 function normalizeUpdateCheckFrequency(value: unknown): UpdateCheckFrequency {
   if (value === 'daily' || value === 'weekly' || value === 'never') return value
-  return 'daily'
+  return 'never'
 }
 
 
@@ -223,6 +224,13 @@ export interface AppSettings {
   aiUrl: string
   aiKey: string
   aiModel: string
+  smartOrganizeEnabled: boolean
+  autoOrganize: boolean
+  autoGroup: boolean
+  autoTags: boolean
+  autoDiscoverGroups: boolean
+  organizePrompt: string
+  groupPrompt: string
   aiOptimizePrompt: string
   aiTodoPrompt: string
   aiPromptPrompt: string
@@ -277,10 +285,10 @@ export const useSettingStore = defineStore('setting', () => {
     trayIconEnabled: true,
     closeBehavior: 'hide',
     rememberLastDirectory: false,
-    globalHotkey: 'Option+Cmd+A',
+    globalHotkey: DEFAULT_SHORTCUTS.showMain,
     autoSaveInterval: 500,
     autoDeleteDays: 0,
-    updateCheckFrequency: 'daily',
+    updateCheckFrequency: 'never',
     codeTheme: 'tokyo-night-dark',
     editorStylePreset: 'default',
     customEditorStyle: {
@@ -288,11 +296,18 @@ export const useSettingStore = defineStore('setting', () => {
       dark: { codeBg: 'rgba(30, 33, 40, 0.8)', codeBorder: 'rgba(55, 60, 70, 0.5)', codeText: '#c9d1d9', inlineCodeBg: 'rgba(30, 33, 40, 0.8)', inlineCodeText: '#f0a0c0', blockquoteBg: 'rgba(35, 38, 45, 0.5)', blockquoteBorder: 'rgba(100, 110, 130, 0.45)', blockquoteText: '#9ca3af' },
     },
     shortcuts: { ...DEFAULT_SHORTCUTS },
-    pinShortcutScope: 'global',
+    pinShortcutScope: 'app',
     pinOffBehavior: 'show',
     aiUrl: 'https://api.deepseek.com/chat/completions',
     aiKey: '',
     aiModel: 'deepseek-v4-flash',
+    smartOrganizeEnabled: false,
+    autoOrganize: false,
+    autoGroup: false,
+    autoTags: false,
+    autoDiscoverGroups: true,
+    organizePrompt: DEFAULT_ORGANIZE_PROMPT,
+    groupPrompt: DEFAULT_GROUP_PROMPT,
     aiOptimizePrompt: '你是一个笔记优化助手，严格按照以下规则优化笔记内容，直接输出结果，不附加任何说明。\n' +
         '输出格式\n' +
         '返回纯字符串，不使用 ``` 代码块包裹\n' +
@@ -387,9 +402,23 @@ export const useSettingStore = defineStore('setting', () => {
         // 老版本的 Key 明文躺在 localStorage 里，下面迁移进钥匙串
         legacyAiKey = typeof parsed.aiKey === 'string' ? parsed.aiKey : ''
         legacyBaiduSearchKey = typeof parsed.baiduSearchKey === 'string' ? parsed.baiduSearchKey : ''
+        // 仅自动升级未修改过的旧版默认命名提示词，完整保留用户自定义内容。
+        const oldPromptV1 = PREVIOUS_ORGANIZE_PROMPT.replace('\n提取', '\n按主要用途选择分组。提取')
+        const isLegacyDefaultPrompt = parsed.organizePrompt === oldPromptV1 || parsed.organizePrompt === PREVIOUS_ORGANIZE_PROMPT
         settings.value = {
           ...settings.value,
           ...parsed,
+          smartOrganizeEnabled: parsed.smartOrganizeEnabled === undefined
+            ? parsed.autoOrganize === true || parsed.autoGroup === true || parsed.autoTags === true
+            : parsed.smartOrganizeEnabled === true,
+          // 旧版自动命名同时生成分组和关键词，只在首次升级时沿用旧开关。
+          autoOrganize: parsed.autoOrganize === true,
+          autoGroup: (parsed.autoGroup ?? parsed.autoOrganize) === true,
+          autoTags: (parsed.autoTags ?? parsed.autoOrganize) === true,
+          autoDiscoverGroups: parsed.autoDiscoverGroups !== false,
+          groupPrompt: typeof parsed.groupPrompt === 'string' ? parsed.groupPrompt : DEFAULT_GROUP_PROMPT,
+          organizePrompt: typeof parsed.organizePrompt === 'string' && !isLegacyDefaultPrompt
+            ? parsed.organizePrompt : DEFAULT_ORGANIZE_PROMPT,
           tabSize: clampTabSize(parsed.tabSize ?? settings.value.tabSize),
           noteBorderWidth: clampNoteBorderWidth(parsed.noteBorderWidth ?? settings.value.noteBorderWidth),
           fileTreeFontSize: clampFileTreeFontSize(parsed.fileTreeFontSize ?? settings.value.fileTreeFontSize),
@@ -511,10 +540,10 @@ export const useSettingStore = defineStore('setting', () => {
       trayIconEnabled: true,
       closeBehavior: 'hide',
       rememberLastDirectory: false,
-      globalHotkey: 'Option+Cmd+A',
+      globalHotkey: DEFAULT_SHORTCUTS.showMain,
       autoSaveInterval: 500,
       autoDeleteDays: 0,
-      updateCheckFrequency: 'daily',
+      updateCheckFrequency: 'never',
       codeTheme: 'tokyo-night-dark',
       editorStylePreset: 'default',
       customEditorStyle: {
@@ -522,11 +551,18 @@ export const useSettingStore = defineStore('setting', () => {
         dark: { codeBg: 'rgba(30, 33, 40, 0.8)', codeBorder: 'rgba(55, 60, 70, 0.5)', codeText: '#c9d1d9', inlineCodeBg: 'rgba(30, 33, 40, 0.8)', inlineCodeText: '#f0a0c0', blockquoteBg: 'rgba(35, 38, 45, 0.5)', blockquoteBorder: 'rgba(100, 110, 130, 0.45)', blockquoteText: '#9ca3af' },
       },
       shortcuts: { ...DEFAULT_SHORTCUTS },
-      pinShortcutScope: 'global',
+      pinShortcutScope: 'app',
       pinOffBehavior: 'show',
       aiUrl: 'https://api.deepseek.com/chat/completions',
       aiKey: '',
       aiModel: 'deepseek-v4-flash',
+      smartOrganizeEnabled: false,
+      autoOrganize: false,
+      autoGroup: false,
+      autoTags: false,
+      autoDiscoverGroups: true,
+      organizePrompt: DEFAULT_ORGANIZE_PROMPT,
+      groupPrompt: DEFAULT_GROUP_PROMPT,
       aiOptimizePrompt: '你是一个笔记优化助手，严格按照以下规则优化笔记内容，直接输出结果，不附加任何说明。\n' +
           '输出格式\n' +
           '返回纯字符串，不使用 ``` 代码块包裹\n' +

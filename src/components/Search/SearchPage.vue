@@ -1,14 +1,18 @@
 <script setup lang="ts">
 import { ref, computed, nextTick, onMounted, onUnmounted, watch } from 'vue'
 import { useNoteStore } from '@/stores/noteStore'
+import { useSettingStore } from '@/stores/settingStore'
 import { useDirectoryStore } from '@/stores/directoryStore'
 import { useI18n } from 'vue-i18n'
+import { directoryRelPath } from '@/utils/notePath'
+import { highlightPattern, indexNote, searchNotes } from '@/utils/noteSearch'
 
 const emit = defineEmits<{
   (e: 'close'): void
 }>()
 
 const noteStore = useNoteStore()
+const settingStore = useSettingStore()
 const directoryStore = useDirectoryStore()
 const { t, locale } = useI18n()
 
@@ -19,18 +23,20 @@ const activeIndex = ref(0)
 
 const isSearching = computed(() => localQuery.value.trim().length > 0)
 
-/** 只有一个范围：全部未删除的笔记，按修改时间倒序 */
-const searchResults = computed(() => {
-  const q = localQuery.value.trim().toLowerCase()
-  let results = noteStore.activeNotes
-
-  // 空查询时列表不渲染，这里不必计算
-  if (q) {
-    results = results.filter(n => searchableText(n).includes(q))
-  }
-
-  return [...results].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 100)
+const searchIndex = computed(() => {
+  const paths = new Map<string, string>()
+  return noteStore.activeNotes.map(note => {
+    const id = note.directoryId ?? ''
+    if (!paths.has(id)) paths.set(id, directoryRelPath(directoryStore.directories, id) ?? t('dirTree.rootDir'))
+    const groupAliases = note.groupId ? noteStore.findGroupById(note.groupId)?.aliases : undefined
+    return indexNote(note, paths.get(id)!, settingStore.settings.smartOrganizeEnabled, groupAliases)
+  })
 })
+
+const highlight = computed(() => highlightPattern(localQuery.value))
+const searchResults = computed(() =>
+  isSearching.value ? searchNotes(searchIndex.value, localQuery.value, noteStore.usageScore) : []
+)
 
 const emptyText = computed(() =>
   isSearching.value ? t('search.noMatch') : t('search.emptyNotes')
@@ -51,63 +57,6 @@ function formatDate(ts: number): string {
   })
 }
 
-/** 去掉语法噪音，只留可读文字；预览与搜索共用同一份口径 */
-function plainText(md: string): string {
-  return md
-    .replace(/```[\s\S]*?```/g, ' ') // 代码块
-    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ') // 图片语法
-    .replace(/!\{[^}]*\}\S*/g, ' ') // !{asset://...} 本地资源
-    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1') // 链接只留文字
-    .replace(/https?:\/\/\S+/g, ' ') // 裸 URL
-    .replace(/<\/?[a-zA-Z][^>]*>/g, ' ') // HTML 标签
-    .replace(/^\s{0,3}(#{1,6}|[-*+]|\d+[.)])\s+/gm, ' ') // 标题/列表前缀
-    .replace(/[#*`_~|>]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-}
-
-/** 搜索用文本：标题 + 正文，带缓存（note 内容变化时按 updatedAt 失效） */
-const searchTextCache = new Map<string, string>()
-
-function searchableText(note: { id: string; title: string; content: string; updatedAt: number }): string {
-  const key = `${note.id}@${note.updatedAt}`
-  const cached = searchTextCache.get(key)
-  if (cached !== undefined) return cached
-
-  if (searchTextCache.size > 400) searchTextCache.clear()
-  const value = `${note.title} ${plainText(note.content)}`.toLowerCase()
-  searchTextCache.set(key, value)
-  return value
-}
-
-function getPreview(s: string): string {
-  return plainText(s).substring(0, 120)
-}
-
-/** 正文开头就是标题时不再重复展示预览 */
-function isSameAsTitle(note: { title: string; content: string }): boolean {
-  const title = note.title.trim()
-  const body = getPreview(note.content)
-  return !body || body === title
-}
-
-function dirNameOf(note: { directoryId?: string | null }): string {
-  if (!note.directoryId) return t('dirTree.rootDir')
-  return directoryStore.getDirectory(note.directoryId)?.name ?? t('dirTree.rootDir')
-}
-
-function escapeHtml(text: string): string {
-  return text.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] as string)
-}
-
-function highlightKeyword(text: string, kw: string): string {
-  if (!kw) return escapeHtml(text)
-  // 先转义再拼 <mark>：笔记正文里的 <img onerror> 不能因为命中关键词就被浏览器执行
-  const escaped = escapeHtml(text)
-  const escapedKw = escapeHtml(kw).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  return escaped.replace(new RegExp(`(${escapedKw})`, 'gi'), '<mark>$1</mark>')
-}
-
 // ---- 交互 ----
 
 function scrollActiveIntoView() {
@@ -124,16 +73,14 @@ function moveActive(delta: number) {
   scrollActiveIntoView()
 }
 
-function openNote(noteId: string) {
-  const note = noteStore.notes.find(n => n.id === noteId)
-  // 同步目录过滤，使主编辑器只显示该目录下的笔记
-  noteStore.setFilterDirectory(note?.directoryId ?? null)
-  noteStore.selectNote(noteId)
+async function openNote({ note, jump }: ReturnType<typeof searchNotes>[number]) {
+  noteStore.selectNote(note.id)
+  noteStore.setFilterDirectory(note.directoryId ?? null)
   emit('close')
-}
-
-function handleSelect(noteId: string) {
-  openNote(noteId)
+  if (!jump) return
+  // 全局搜索与编辑器互斥挂载，等待新编辑器就绪。
+  await nextTick()
+  window.dispatchEvent(new CustomEvent('marknote:search-hit', { detail: { id: note.id, query: jump } }))
 }
 
 function handleCancel() {
@@ -142,6 +89,7 @@ function handleCancel() {
 }
 
 function handleKeydown(e: KeyboardEvent) {
+  if (e.isComposing) return
   if (e.key === 'Escape') {
     e.preventDefault()
     handleCancel()
@@ -163,7 +111,7 @@ function handleKeydown(e: KeyboardEvent) {
     const target = searchResults.value[activeIndex.value]
     if (target) {
       e.preventDefault()
-      openNote(target.id)
+      void openNote(target)
     }
   }
 }
@@ -209,29 +157,33 @@ onUnmounted(() => {
         </div>
 
         <div
-          v-for="(note, index) in searchResults"
-          :key="note.id"
+          v-for="(result, index) in searchResults"
+          :key="result.note.id"
           :data-idx="index"
           class="result-item"
           :class="{ 'is-active': index === activeIndex }"
           @mouseenter="activeIndex = index"
-          @click="handleSelect(note.id)"
+          @click="openNote(result)"
         >
-          <div class="result-title" v-html="highlightKeyword(note.title || $t('search.untitled'), localQuery)"></div>
-          <div
-            v-if="!isSameAsTitle(note)"
-            class="result-preview"
-            v-html="highlightKeyword(getPreview(note.content), localQuery)"
-          ></div>
+          <div class="result-title">
+            <template v-for="(part, i) in (result.title || $t('search.untitled')).split(highlight)" :key="i">
+              <mark v-if="i % 2">{{ part }}</mark><template v-else>{{ part }}</template>
+            </template>
+          </div>
+          <div v-if="result.snippet" class="result-preview">
+            <template v-for="(part, i) in result.snippet.split(highlight)" :key="i">
+              <mark v-if="i % 2">{{ part }}</mark><template v-else>{{ part }}</template>
+            </template>
+          </div>
 
           <div class="result-meta">
             <span class="meta-dir">
               <i class="i-mdi-folder-outline"></i>
-              {{ dirNameOf(note) }}
+              {{ result.directory }}
             </span>
-            <i v-if="note.isLocked" class="i-mdi-lock-outline meta-lock"></i>
+            <i v-if="result.note.isLocked" class="i-mdi-lock-outline meta-lock"></i>
             <span class="meta-dot">·</span>
-            <span class="meta-date">{{ formatDate(note.updatedAt) }}</span>
+            <span class="meta-date">{{ formatDate(result.note.updatedAt) }}</span>
           </div>
         </div>
       </div>

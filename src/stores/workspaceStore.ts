@@ -25,7 +25,7 @@ interface WorkspaceFile {
 export const ICLOUD_WORKSPACE_ID = 'icloud'
 const CURRENT_KEY = 'currentWorkspaceId'
 /** iCloud 空间的显示名（自定义空间名由用户决定） */
-export const DEFAULT_ICLOUD_NAME = '默认空间'
+export const DEFAULT_ICLOUD_NAME = '本地副本'
 
 function dirNameOf(path: string): string {
   const parts = path.split('/').filter(Boolean)

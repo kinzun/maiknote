@@ -618,16 +618,12 @@ fn workspace_base(app: &AppHandle, base_path: &str) -> Result<String, String> {
         .to_string())
 }
 
-/// Get the iCloud path for storing notes
+/// 保留前端命令名，Lab 的默认空间只使用独立的本地副本。
 #[tauri::command]
-async fn get_icloud_path() -> Result<String, String> {
-    let home = std::env::var("HOME").map_err(|e| e.to_string())?;
-    let path = format!("{}/Library/Mobile Documents/com~apple~CloudDocs/MaikNote", home);
-
-    // Create directory if it doesn't exist
-    fs::create_dir_all(&path).map_err(|e| e.to_string())?;
-
-    Ok(path)
+async fn get_icloud_path(app: AppHandle) -> Result<String, String> {
+    let path = workspace::lab_notes(&app)?;
+    workspace::safe_fs::create_dir_all(&path)?;
+    Ok(path.to_string_lossy().into_owned())
 }
 
 /// Read metadata.json file
@@ -787,10 +783,30 @@ async fn write_note(
     dir: Option<String>,
     file_name: String,
     content: String,
-) -> Result<(), String> {
+    create_only: Option<bool>,
+) -> Result<String, String> {
     let base_path = workspace_base(&app, &base_path)?;
-    let path = checked_note_path(&base_path, dir.as_deref(), &file_name)?;
-    workspace::safe_fs::write_file(&path, content.as_bytes(), true)
+    let mut path = checked_note_path(&base_path, dir.as_deref(), &file_name)?;
+    if create_only.unwrap_or(false) {
+        path = available_note_path(&path);
+        workspace::safe_fs::create_note(&path, content.as_bytes())?;
+    } else {
+        workspace::safe_fs::write_file(&path, content.as_bytes(), true)?;
+    }
+    Ok(path.file_name().unwrap().to_string_lossy().into_owned())
+}
+
+fn available_note_path(path: &Path) -> PathBuf {
+    let stem = path.file_stem().unwrap().to_string_lossy();
+    let mut candidate = path.to_path_buf();
+    let mut index = 2;
+    while workspace::safe_fs::exists(&candidate) {
+        let suffix = format!(" {index}");
+        let prefix: String = stem.chars().take(60 - suffix.len()).collect();
+        candidate = path.with_file_name(format!("{prefix}{suffix}.md"));
+        index += 1;
+    }
+    candidate
 }
 
 /// 把文件移动到系统废纸篓（~/.Trash），失败时回退为直接删除。
@@ -1030,42 +1046,17 @@ async fn move_note_file(
     to_dir: Option<String>,
     file_name: String,
     new_file_name: Option<String>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let base_path = workspace_base(&app, &base_path)?;
-    let root = Path::new(&base_path);
     let src = checked_note_path(&base_path, from_dir.as_deref(), &file_name)?;
     let target_name = new_file_name.as_deref().unwrap_or(&file_name);
     let dest = checked_note_path(&base_path, to_dir.as_deref(), target_name)?;
-
     if src == dest {
-        return Ok(());
+        return Ok(file_name);
     }
-    if !workspace::safe_fs::exists(&src) {
-        // 源不存在就什么都不做；内容会在下次保存时写到目标位置
-        return Ok(());
-    }
-
-    // 目标已存在（同名笔记）时不覆盖，加序号
-    let mut final_dest = dest.clone();
-    if workspace::safe_fs::exists(&final_dest) {
-        let stem = dest
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("未命名")
-            .to_string();
-        let mut i = 2;
-        loop {
-            let candidate = dest.with_file_name(format!("{} {}.md", stem, i));
-            let candidate = workspace::ensure_within_base(root, &candidate)?;
-            if !workspace::safe_fs::exists(&candidate) {
-                final_dest = candidate;
-                break;
-            }
-            i += 1;
-        }
-    }
-
-    workspace::safe_fs::rename(&src, &final_dest, true)
+    let final_dest = available_note_path(&dest);
+    workspace::safe_fs::move_note(&src, &final_dest)?;
+    Ok(final_dest.file_name().unwrap().to_string_lossy().into_owned())
 }
 
 /// 迁移：把老布局（note_<id>.md、以目录 id 命名的扁平文件夹）改造成真实名字布局
@@ -2981,6 +2972,23 @@ mod path_boundary_tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn note_rename_preserves_content_and_never_overwrites() {
+        let dir = tmp("rename").canonicalize().unwrap();
+        let src = dir.join("draft.md");
+        let dst = dir.join("重名.md");
+        workspace::safe_fs::create_note(&src, b"original").unwrap();
+        fs::write(&dst, "other").unwrap();
+        assert!(workspace::safe_fs::create_note(&dst, b"new").is_err());
+        assert!(workspace::safe_fs::move_note(&src, &dst).is_err());
+        let final_path = available_note_path(&dst);
+        assert_eq!(final_path, dir.join("重名 2.md"));
+        workspace::safe_fs::move_note(&src, &final_path).unwrap();
+        assert_eq!(fs::read_to_string(final_path).unwrap(), "original");
+        assert_eq!(fs::read_to_string(dst).unwrap(), "other");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

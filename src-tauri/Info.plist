@@ -9,12 +9,12 @@
 	<array>
 		<dict>
 			<key>CFBundleURLName</key>
-			<string>com.april.maiknote.link</string>
+			<string>com.kinzun.maiknote.lab.link</string>
 			<key>CFBundleTypeRole</key>
 			<string>Viewer</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
-				<string>maiknote</string>
+				<string>maiknote-lab</string>
 			</array>
 		</dict>
 	</array>

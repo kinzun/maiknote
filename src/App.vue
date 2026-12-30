@@ -17,13 +17,14 @@ import { useEdgePanel, isMainAutoHideSuppressed } from '@/composables/useEdgePan
 import { useDesktopNotes } from '@/composables/useDesktopNotes'
 import { useVersionCheck } from '@/composables/useVersionCheck'
 import { useWebdavSync } from '@/composables/useWebdavSync'
-import { syncAppIcon } from '@/composables/useAppIcon'
 import { useI18n } from 'vue-i18n'
 import { isNativeDialogCurrentlyOpen } from '@/stores/dialogStore'
 import TitleBar from '@/components/TitleBar/TitleBar.vue'
 import Editor from '@/components/Editor/MilkdownEditor.vue'
 import Settings from '@/components/Settings/Settings.vue'
 import SearchPage from '@/components/Search/SearchPage.vue'
+import TopicReviewDialog from '@/components/Sidebar/TopicReviewDialog.vue'
+import OrganizeDialog from '@/components/Sidebar/OrganizeDialog.vue'
 import FileTree from '@/components/Sidebar/FileTree.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import PrivacyWelcome from '@/components/common/PrivacyWelcome.vue'
@@ -99,7 +100,7 @@ function closeGuide() {
   const wasFirstRun = !settingStore.settings.guideSeen
   showGuide.value = false
   settingStore.updateSettings('guideSeen', true)
-  // 教程里写了「⌥⌘A 唤出 / 收起」，光说不练等于没说：
+  // 教程里写了「⌥⌘M 唤出 / 收起」，光说不练等于没说：
   // 第一次看完，必须真的按一次再按回来，才算走完引导。
   if (wasFirstRun && !settingStore.settings.shortcutTutorialSeen) {
     if (settingStore.settings.globalHotkey.trim()) {
@@ -162,7 +163,7 @@ onMounted(async () => {
   window.addEventListener('marknote:open-guide', openGuide)
   try {
     unlistenTrayGuide = await listen('marknote:open-guide', () => openGuide())
-    // ⌥⌘A 由后端全局快捷键处理，这里靠它回报的状态推进练习进度
+    // ⌥⌘M 由后端全局快捷键处理，这里靠它回报的状态推进练习进度
     // 上次演练没走完（比如没按就退出了）：这次启动接着练，别让它能被绕过
     if (
       settingStore.settings.privacyAcknowledged
@@ -301,9 +302,6 @@ onMounted(async () => {
   // Load settings
   settingStore.loadSettings()
 
-  // 启动时把 macOS 应用图标同步成设置里选中的 Logo（后台进行，不阻塞界面）
-  void syncAppIcon(settingStore.settings.noteLogoVariant)
-
   // 应用窗口透明度
   if (settingStore.settings.windowAlpha < 1.0) {
     await invoke('set_window_alpha', { alpha: settingStore.settings.windowAlpha })
@@ -337,6 +335,7 @@ onMounted(async () => {
 
   // 窗口失去焦点时隐藏（置顶时不隐藏，对话框打开时不隐藏）
   unlistenFocus = await appWindow.onFocusChanged(({ payload: focused }) => {
+    if (!focused) noteStore.finishDraft()
     if (
       !focused
       && !settingStore.settings.alwaysOnTop
@@ -420,7 +419,7 @@ onUnmounted(() => {
           @open-settings="openSettings"
         />
         <!-- 侧栏开关：贴在编辑器左下角、字数统计的上方（原来展开按钮的位置） -->
-        <div class="editor-main">
+        <div class="editor-main" @copy.capture="noteStore.recordCopy">
           <Editor />
           <button
             class="sidebar-open-btn"
@@ -460,7 +459,7 @@ onUnmounted(() => {
     <!-- 内置使用教程：第一次启动自动弹一次，关掉后不再自动出现 -->
     <GuidePanel v-if="showGuide" :first-run="isFirstRun" @close="closeGuide" />
 
-    <!-- 首次引导的最后一环：亲手按一次 ⌥⌘A -->
+    <!-- 首次引导的最后一环：亲手按一次 ⌥⌘M -->
     <ShortcutCoach
       v-if="showShortcutCoach && !showGuide"
       :phase="coachPhase"
@@ -468,6 +467,8 @@ onUnmounted(() => {
     />
 
     <!-- 应用内确认框：WKWebView 不支持 window.confirm，统一走这里 -->
+    <TopicReviewDialog v-if="noteStore.topicReview" />
+    <OrganizeDialog v-if="noteStore.organizationPreview" />
     <ConfirmDialog />
   </div>
 </template>

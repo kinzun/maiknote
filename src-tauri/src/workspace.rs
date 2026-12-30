@@ -40,6 +40,11 @@ fn config_dir(app: &AppHandle) -> Result<PathBuf, String> {
         .map_err(|e| format!("取应用配置目录失败: {}", e))
 }
 
+// Lab 与正式版分开存储，不将用户的 iCloud 目录加入可写根。
+pub(crate) fn lab_notes(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(config_dir(app)?.join("Notes"))
+}
+
 fn meta_root(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(config_dir(app)?.join("workspace-meta"))
 }
@@ -362,6 +367,27 @@ mod safe_fs_impl {
         file.write_all(bytes).map_err(|e| e.to_string())
     }
 
+    pub(crate) fn create_note(path: &Path, bytes: &[u8]) -> Result<(), String> {
+        let (parent, name) = open_parent_io(path, true).map_err(|e| e.to_string())?;
+        let mut file = openat_io(parent.as_raw_fd(), &name, WRITE_FLAGS | libc::O_EXCL, 0o600)
+            .map_err(|e| e.to_string())?;
+        file.write_all(bytes).map_err(|e| e.to_string())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn move_note(src: &Path, dst: &Path) -> Result<(), String> {
+        let (from, src_name) = open_parent_io(src, false).map_err(|e| e.to_string())?;
+        let (to, dst_name) = open_parent_io(dst, true).map_err(|e| e.to_string())?;
+        let a = c_name(&src_name).map_err(|e| e.to_string())?;
+        let b = c_name(&dst_name).map_err(|e| e.to_string())?;
+        // 探测重名之后其它进程仍可能创建同名文件，最后一步也必须拒绝覆盖。
+        let rc = unsafe {
+            libc::renameatx_np(from.as_raw_fd(), a.as_ptr(), to.as_raw_fd(), b.as_ptr(), libc::RENAME_EXCL)
+        };
+        if rc != 0 { return Err(io::Error::last_os_error().to_string()); }
+        Ok(())
+    }
+
     pub(crate) fn create_dir_all(path: &Path) -> Result<(), String> {
         open_dir_io(path, true).map(|_| ()).map_err(|e| e.to_string())
     }
@@ -574,6 +600,20 @@ mod safe_fs_impl {
 
 pub(crate) mod safe_fs {
     pub(crate) use super::safe_fs_impl::*;
+
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn move_note(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
+        copy_file(src, dst, false)?;
+        remove_file(src)
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn create_note(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+        use std::io::Write;
+        if let Some(parent) = path.parent() { create_dir_all(parent)?; }
+        std::fs::OpenOptions::new().create_new(true).write(true).open(path)
+            .and_then(|mut file| file.write_all(bytes)).map_err(|e| e.to_string())
+    }
 }
 
 /// 自定义空间的目录至少要这么深（/Users/<name>/<folder>）：再浅的就是根目录、/Users、家目录，
@@ -623,7 +663,7 @@ fn validate_saved_workspace_entry(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 允许落盘的根目录：应用配置目录（workspaces.json / workspace-meta）、iCloud 默认空间，
+/// 允许落盘的根目录：应用配置目录（含本地测试空间），
 /// 以及用户在配置里登记过的自选空间——自选空间可以在任意位置，只能从配置里读。
 fn allowed_roots(app: &AppHandle) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
@@ -647,9 +687,6 @@ fn allowed_roots(app: &AppHandle) -> Vec<PathBuf> {
             }
         }
         roots.push(config);
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        roots.push(PathBuf::from(home).join("Library/Mobile Documents/com~apple~CloudDocs/MaikNote"));
     }
     roots
 }

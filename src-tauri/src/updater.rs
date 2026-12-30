@@ -85,6 +85,9 @@ async fn check_endpoint(app: &AppHandle, endpoint: &str, timeout: Duration) -> R
 /// 先尝试直连 GitHub（5s 超时）；失败后自动尝试加速域名 github.91kfc.vip（10s 超时）；
 /// 两者均失败则报错。返回的布尔标记是否使用了镜像。
 async fn check_with_fallback(app: &AppHandle) -> Result<Option<(Update, bool)>, String> {
+    if app.config().identifier.ends_with(".lab") {
+        return Err("独立测试版不接收官方版本更新".into());
+    }
     match check_endpoint(app, DIRECT_ENDPOINT, DIRECT_CHECK_TIMEOUT).await {
         Ok(opt) => Ok(opt.map(|u| (u, false))),
         Err(direct_err) => {

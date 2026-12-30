@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::fs;
 
-const APP_NAME: &str = "MaikNote";
+const APP_NAME: &str = "MaikNote Lab";
 const LAUNCH_ARG: &str = "--flag1";
 
 // ====== macOS SMAppService (macOS 13+) ======

@@ -4,6 +4,7 @@ import { Plugin, PluginKey } from '@tiptap/pm/state'
 import { Decoration, DecorationSet } from '@tiptap/pm/view'
 import type { EditorView } from '@tiptap/pm/view'
 import type { Node as PMNode } from '@tiptap/pm/model'
+import { useNoteStore } from '@/stores/noteStore'
 import { copyText } from '@/utils/clipboard'
 
 const codeBlockCopyKey = new PluginKey('codeBlockCopy')
@@ -118,6 +119,7 @@ function createCopyButton(view: EditorView, getPos: () => number | undefined): C
 
     void copyText(code).then((ok) => {
       if (ok) {
+        useNoteStore().recordCopy()
         flashDone()
       } else {
         btn.title = '复制失败，请重试'

@@ -5,7 +5,7 @@
 
 use std::process::Command;
 
-const SERVICE: &str = "MaikNote";
+const SERVICE: &str = "MaikNote Lab";
 const SECURITY: &str = "/usr/bin/security";
 
 /// 账号名会直接进命令行参数，先限死字符集
