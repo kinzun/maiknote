@@ -21,7 +21,7 @@ const warning = ref('')
 // 一站式弹窗内的用户勾选与单篇微调状态
 const checkedNotes = ref(new Set<string>())
 const overrideGroup = ref(new Map<string, string>())
-const ignoredGroups = ref(new Set<string>())
+const ignoredNotes = ref(new Set<string>())
 const includeGrouped = computed({
   get: () => Boolean(review.value?.includeGrouped),
   set: (val: boolean) => {
@@ -33,19 +33,21 @@ const includeGrouped = computed({
 
 const reviewItems = computed<TopicReviewItem[]>(() => {
   if (props.suggestions) return []
-  return (review.value?.items ?? []).filter(item => !ignoredGroups.value.has(groupKey(item.group)))
+  return (review.value?.items ?? []).filter(item => !ignoredNotes.value.has(item.noteId))
 })
 
-// 每次分析结果变化时初始化默认勾选：已有组直通项默认勾选；新组/改组默认不勾选
-watch(() => review.value?.items, (items) => {
+// 同一次分析中，AI 只补充新条目，保留用户已调整的本地结果。
+watch([review, () => review.value?.items], ([state, items], [previous, previousItems]) => {
   if (props.suggestions) return
-  const nextChecked = new Set<string>()
-  for (const item of items ?? []) {
-    if (item.existing && !item.isReassign) nextChecked.add(item.noteId)
+  if (state !== previous) {
+    checkedNotes.value.clear()
+    overrideGroup.value.clear()
+    ignoredNotes.value.clear()
   }
-  checkedNotes.value = nextChecked
-  overrideGroup.value = new Map()
-  ignoredGroups.value = new Set()
+  const known = new Set(state === previous ? previousItems?.map(item => item.noteId) : [])
+  for (const item of items ?? []) {
+    if (!known.has(item.noteId) && item.existing && !item.isReassign) checkedNotes.value.add(item.noteId)
+  }
 }, { immediate: true })
 
 interface GroupedBucket {
@@ -99,15 +101,18 @@ const counts = computed(() => {
   const local = review.value?.localMatched ?? 0
   const ai = review.value?.aiAnalyzed ?? 0
   const skipped = store.activeNotes.length - breakdown.value.eligible.length
+  const remaining = Math.max(0, poolLen - local)
   if (zh.value) {
     const scope = includeGrouped.value ? `可分析 ${poolLen} 篇` : `待整理 ${poolLen} 篇`
     if (review.value?.loading && review.value?.aiPending) {
-      return `${scope} · 规则命中 ${local} 篇 · 正在用 AI 分析剩余 ${Math.max(0, poolLen - local)} 篇…`
+      return `${scope} · 规则命中 ${local} 篇 · 正在用 AI 分析剩余 ${remaining} 篇…`
     }
     if (review.value?.loading) return `${scope} · 正在分析…`
-    return `${scope} · 规则命中 ${local} 篇 · AI 分析 ${ai} 篇 · 跳过 ${skipped} 篇`
+    const aiStatus = review.value?.aiError ? `AI 未完成 ${remaining} 篇` : `AI 分析 ${ai} 篇`
+    return `${scope} · 规则命中 ${local} 篇 · ${aiStatus} · 跳过 ${skipped} 篇`
   }
-  return `${poolLen} notes · ${local} rule-matched · ${ai} AI analyzed · ${skipped} skipped`
+  const aiStatus = review.value?.aiError ? `${remaining} AI incomplete` : `${ai} AI analyzed`
+  return `${poolLen} notes · ${local} rule-matched · ${aiStatus} · ${skipped} skipped`
 })
 
 const sections = computed(() => {
@@ -137,7 +142,7 @@ const selectedCount = computed(() => {
   return count
 })
 
-const canApply = computed(() => selectedCount.value > 0 || ignoredGroups.value.size > 0)
+const canApply = computed(() => selectedCount.value > 0 || ignoredNotes.value.size > 0)
 
 const heading = computed(() => {
   if (props.suggestions) return zh.value ? 'AI 分组建议' : 'AI suggestions'
@@ -217,12 +222,10 @@ function setBucketGroupOverride(bucket: GroupedBucket, value: string) {
 }
 
 function ignoreBucket(bucket: GroupedBucket) {
-  const next = new Set(ignoredGroups.value)
-  next.add(bucket.key)
-  ignoredGroups.value = next
-  const checked = new Set(checkedNotes.value)
-  for (const item of bucket.items) checked.delete(item.noteId)
-  checkedNotes.value = checked
+  for (const item of bucket.items) {
+    ignoredNotes.value.add(item.noteId)
+    checkedNotes.value.delete(item.noteId)
+  }
 }
 
 async function applySelected() {
@@ -239,8 +242,7 @@ async function applySelected() {
   const deferred: { noteId: string; group: string; reason?: string }[] = []
 
   for (const item of review.value.items ?? []) {
-    const key = groupKey(item.group)
-    if (ignoredGroups.value.has(key)) {
+    if (ignoredNotes.value.has(item.noteId)) {
       ignored.push({ noteId: item.noteId, group: item.group })
       continue
     }
@@ -332,7 +334,11 @@ function resolve(group: string, to: string | null) {
 
         <!-- 一站式整理模式 -->
         <template v-else>
-          <p v-if="!targetPool.length && !review?.loading">
+          <p v-if="review?.aiError" role="alert">
+            {{ zh ? review.aiError : 'AI analysis failed. Check your settings or retry.' }}
+            <template v-if="review.localMatched">{{ zh ? '本地匹配仍可应用。' : 'Local matches are still available.' }}</template>
+          </p>
+          <p v-else-if="!targetPool.length && !review?.loading">
             {{ includeGrouped
               ? (zh ? '没有可分析的笔记，展开下方查看原因。' : 'No eligible notes.')
               : (zh ? '「待整理」已清空！如需复查已分组笔记，可勾选右上角「同时检查已分组」。' : 'Inbox is clear! Check "Include grouped" to review filed notes.') }}
@@ -442,6 +448,10 @@ function resolve(group: string, to: string | null) {
       </div>
 
       <footer>
+        <p v-if="review?.aiPending && canApply">{{ zh ? '现在应用将停止本次 AI 分析。' : 'Applying now stops the pending AI analysis.' }}</p>
+        <p v-else-if="!suggestions && (review?.aiPending || review?.aiAnalyzed || review?.aiError)">{{ zh
+          ? 'AI 可参考标题、分组等信息，缺少关键词和要点的草稿可附最多 120 字摘录。'
+          : 'AI can use titles, group details and up to 120 characters from drafts without keywords or topics.' }}</p>
         <p>{{ zh ? '仅更新虚拟分组，不改动文件名、正文与文件夹位置。' : 'Only virtual groups change. Files and folders stay untouched.' }}</p>
         <div>
           <button @click="cancel" :disabled="review?.applying">
@@ -507,6 +517,7 @@ summary { cursor: pointer; padding: 7px 0; font-weight: 500; border-top: 1px sol
 .skipped-box > summary { font-size: 12px; color: var(--color-text-secondary); font-weight: 400; }
 .sub-section { padding-left: 8px; margin-bottom: 6px; }
 .sub-title { font-size: 11px; color: var(--color-text-secondary); font-weight: 600; padding: 4px 0 2px; }
+footer p { margin: 0; }
 footer div, .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
 .actions { margin: 8px 0 12px 18px; }
 .actions.compact { margin: 6px 0 10px 20px; }

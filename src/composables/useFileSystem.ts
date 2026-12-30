@@ -17,6 +17,38 @@ async function safeInvoke<T>(command: string, args?: Record<string, unknown>): P
   return invoke<T>(command, args)
 }
 
+// Rust 只在文件不存在时返回合法空索引。空白、读失败和结构错误都必须中止写入。
+export function parseNoteMetadata(content: string): NoteMetadata {
+  const data = JSON.parse(content) as NoteMetadata
+  const ids = new Set<string>()
+  if (!Array.isArray(data?.notes) || (data.version !== undefined && ![1, 2].includes(data.version))
+    || (data.groups != null && (!Array.isArray(data.groups) || data.groups.some(group => typeof group?.name !== 'string')))
+    || (data.smartGroups != null && (!Array.isArray(data.smartGroups) || data.smartGroups.some(name => typeof name !== 'string')))) {
+    throw new Error('metadata.json 格式错误或版本不支持')
+  }
+  for (const note of data.notes) {
+    if (typeof note?.id !== 'string' || !note.id.trim() || ids.has(note.id)
+      || typeof note.title !== 'string'
+      || (note.directoryId != null && typeof note.directoryId !== 'string')
+      || (note.aliases != null && (!Array.isArray(note.aliases) || note.aliases.some(name => typeof name !== 'string')))
+      || (note.tags != null && (!Array.isArray(note.tags) || note.tags.some(tag => typeof tag !== 'string')))
+      || (note.fileName != null && (typeof note.fileName !== 'string' || !note.fileName.trim()))) {
+      throw new Error('metadata.json 笔记条目无效或 ID 重复')
+    }
+    ids.add(note.id)
+  }
+  return data
+}
+
+export function parseDirectoryData(content: string): DirectoryData {
+  const data = JSON.parse(content) as DirectoryData
+  if (!Array.isArray(data?.directories)
+    || data.directories.some(dir => typeof dir?.id !== 'string' || !dir.id || typeof dir.name !== 'string' || !dir.name)) {
+    throw new Error('directories.json 格式错误')
+  }
+  return data
+}
+
 /**
  * File system operations using Tauri commands.
  * 所有路径都按「当前工作空间」解析：content = 笔记/文件夹/图片根目录，meta = metadata.json 等索引文件所在目录。
@@ -53,36 +85,9 @@ export function useFileSystem() {
    * Read metadata.json file
    */
   async function readMetadata(): Promise<NoteMetadata> {
-    let content: string
-    try {
-      const path = await getMetaPath()
-      content = await safeInvoke<string>('read_metadata', { basePath: path })
-    } catch (e) {
-      // 读不到（文件还没建、或不在 Tauri 里）：当作全新安装
-      console.error('Failed to read metadata, creating new:', e)
-      return {
-        version: 1,
-        notes: [],
-      }
-    }
-
-    // 空文件同样是"还没有索引"，不是损坏
-    if (!content || !content.trim()) {
-      return {
-        version: 1,
-        notes: [],
-      }
-    }
-
-    try {
-      return JSON.parse(content) as NoteMetadata
-    } catch (e) {
-      // 解析失败 = 索引已经损坏。这里绝不能静默返回空索引：下一次保存会把
-      // 真实索引覆盖成空表，笔记文件从此变成无主孤儿。往上抛，让初始化停在
-      // 错误态（Rust 侧覆盖前还会备份成 metadata.bak.json）。
-      console.error('metadata.json is corrupted, refusing to fall back to empty index:', e)
-      throw new Error('metadata.json 内容损坏，已停止加载以免覆盖笔记索引')
-    }
+    const path = await getMetaPath()
+    const content = await safeInvoke<string>('read_metadata', { basePath: path })
+    return parseNoteMetadata(content)
   }
 
   /**
@@ -336,7 +341,7 @@ export function useFileSystem() {
     try {
       const path = await getMetaPath()
       const content = await safeInvoke<string>('read_directories', { basePath: path })
-      const data = JSON.parse(content) as DirectoryData
+      const data = parseDirectoryData(content)
       // 读成功 = 磁盘上的索引可信，解除失败标志：下一次保存可以正常写回
       directoriesIndexState.failed = false
       directoriesIndexState.reason = null

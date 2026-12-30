@@ -89,6 +89,9 @@ export function useShortcuts(onOpenSettings?: () => void, onOpenSearch?: () => v
 
   async function handleKeydown(e: KeyboardEvent) {
     const shortcuts = settingStore.settings.shortcuts
+    if ((noteStore.loadError || noteStore.isLoading || workspaceStore.switching)
+      && !matchesShortcut(e, shortcuts.nextWorkspace) && !matchesShortcut(e, shortcuts.prevWorkspace)
+      && !(e.metaKey && e.code === 'KeyW')) return
 
     // 焦点在输入框（搜索框、源码模式的 textarea）里时：
     // 纯字面按键留给输入，别抢；带 Cmd / Option / Ctrl 的组合键照常触发。
@@ -269,7 +272,12 @@ export function useShortcuts(onOpenSettings?: () => void, onOpenSearch?: () => v
     if (matchesShortcut(e, shortcuts.saveSync)) {
       e.preventDefault()
       // 保存是防抖的，先冲掉队列，否则推上去的是上一次的内容
-      await noteStore.flushPendingSave()
+      try {
+        await noteStore.flushPendingSave()
+      } catch (e) {
+        console.error('笔记尚未保存，已取消同步:', e)
+        return
+      }
       const workspace = workspaceStore.current
       if (!workspace) return
       await webdavStore.initialize()

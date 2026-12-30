@@ -19,7 +19,7 @@ import TopicReviewDialog from '@/components/Sidebar/TopicReviewDialog.vue'
 import WorkspaceSwitcher from '@/components/Sidebar/WorkspaceSwitcher.vue'
 import ContributionGraph from '@/components/Sidebar/ContributionGraph.vue'
 import VersionHistoryDialog from '@/components/Sidebar/VersionHistoryDialog.vue'
-import { groupKey, NOTE_TYPES } from '@/utils/smartOrganize'
+import { groupKey, isSensitive, NOTE_TYPES } from '@/utils/smartOrganize'
 import { directoryRelPath, fileNameForTitle } from '@/utils/notePath'
 import { useWorkspaceStore } from '@/stores/workspaceStore'
 import { useWebdavStore } from '@/stores/webdavStore'
@@ -175,6 +175,13 @@ const showSuggestions = ref(false)
 const treeBody = ref<HTMLElement>()
 const VIRTUAL_EXPANDED_KEY = 'fileTree.virtualExpanded'
 const expandedVirtual = ref(loadExpanded(VIRTUAL_EXPANDED_KEY))
+const RECENT_LIMIT_KEY = 'fileTree.recentLimit'
+const recentLimit = ref(localStorage.getItem(RECENT_LIMIT_KEY) === '5' ? 5 : 10)
+const nextRecentLimit = computed(() => recentLimit.value === 5 ? 10 : 5)
+const recentLimitHint = computed(() => zh.value
+  ? `当前最多显示 ${recentLimit.value} 篇，点击切换到 ${nextRecentLimit.value} 篇`
+  : `Showing up to ${recentLimit.value} recent notes. Click to switch to ${nextRecentLimit.value}.`)
+watch(recentLimit, limit => localStorage.setItem(RECENT_LIMIT_KEY, String(limit)))
 
 function toggleVirtual(key: string) {
   const expanded = expandedVirtual.value
@@ -206,9 +213,17 @@ watch([smart, () => noteStore.currentNoteId, () => noteStore.currentNote?.smartG
   if (!smart.value || !note) return
   if (typeFilter.value && note.noteType !== typeFilter.value) typeFilter.value = ''
   revealGroup(note.smartGroup ?? '')
-  if (treeBody.value) {
-    nextTick(() => treeBody.value?.querySelector('.nested.active')?.scrollIntoView({ block: 'nearest' }))
-  }
+  nextTick(() => {
+    const tree = treeBody.value
+    if (!tree) return
+    // 最近列表里已能看到当前笔记，改名或归组后不再跳到下方的同一篇。
+    const recent = tree.querySelector('.recent-note.active')?.getBoundingClientRect()
+    if (recent) {
+      const bounds = tree.getBoundingClientRect()
+      if (recent.top >= bounds.top && recent.bottom <= bounds.bottom) return
+    }
+    tree.querySelector('.nested.active')?.scrollIntoView({ block: 'nearest' })
+  })
 }, { immediate: true })
 
 const typeIcons: Record<string, string> = {
@@ -225,7 +240,7 @@ interface Section { key: string; label: string; icon: string; notes: Note[]; gro
 const virtualSections = computed(() => {
   if (!enabled.value) return []
   const sections: Section[] = [
-    { key: 'recent', label: zh.value ? '最近使用' : 'Recent', icon: 'i-mdi-history', notes: noteStore.recentNotes.filter(matchesType) },
+    { key: 'recent', label: zh.value ? '最近使用' : 'Recent', icon: 'i-mdi-history', notes: noteStore.recentNotes.filter(matchesType).slice(0, recentLimit.value) },
     { key: 'frequent', label: zh.value ? '经常使用' : 'Frequent', icon: 'i-mdi-trending-up', notes: noteStore.frequentNotes.filter(matchesType) },
   ].filter(section => section.notes.length)
   if (!smart.value) return sections
@@ -250,6 +265,13 @@ const virtualSections = computed(() => {
   }
   return sections
 })
+
+function formerTitle(note: Note) {
+  const old = note.aliases?.[note.aliases.length - 1]
+  if (note.isLocked || typeof old !== 'string' || !old.trim() || old === note.title
+    || ['New Note', 'Untitled', '私密笔记'].includes(old) || isSensitive(old)) return ''
+  return (zh.value ? '原名 · ' : 'Previously · ') + old
+}
 
 function smartLabel(note: Note, group?: string) {
   const title = noteLabel(note)
@@ -1365,12 +1387,17 @@ onBeforeUnmount(() => {
             <span class="row-toggle">
               <i class="i-mdi-chevron-right" :class="{ expanded: expandedVirtual.has(section.key) }"></i>
             </span>
-            <i class="row-icon" :class="section.icon"></i>
+            <i v-if="section.key !== 'recent' || props.width >= 180 || treeFontScale <= 1.2" class="row-icon" :class="section.icon"></i>
             <span class="row-label">{{ section.label }}</span>
-            <span class="row-count">{{ section.notes.length }}</span>
+            <span v-if="section.key !== 'recent'" class="row-count">{{ section.notes.length }}</span>
           </button>
           <button
-            v-if="section.group === ''" class="icon-btn"
+            v-if="section.key === 'recent'" class="recent-limit"
+            :title="recentLimitHint" :aria-label="recentLimitHint"
+            @click="recentLimit = nextRecentLimit"
+          ><span class="row-count">{{ recentLimit }}</span></button>
+          <button
+            v-else-if="section.group === ''" class="icon-btn"
             :title="$t('fileTree.newNote')" :aria-label="$t('fileTree.newNote')"
             @click="createInboxNote"
           ><i class="i-mdi-plus"></i></button>
@@ -1386,11 +1413,11 @@ onBeforeUnmount(() => {
             v-for="note in section.notes"
             :key="note.id"
             class="tree-row note-row"
-            :class="{ active: note.id === noteStore.currentNoteId, dragging: dragNoteId === note.id, nested: section.group !== undefined }"
+            :class="{ active: note.id === noteStore.currentNoteId, dragging: dragNoteId === note.id, nested: section.group !== undefined, 'recent-note': section.key === 'recent' }"
             :data-topic="section.group"
             :data-smart-note-id="note.id"
             :aria-current="note.id === noteStore.currentNoteId"
-            :title="[noteLabel(note), note.noteType, noteDirLabel(note)].filter(Boolean).join('\n')"
+            :title="[noteLabel(note), section.key === 'recent' && formerTitle(note), note.noteType, noteDirLabel(note)].filter(Boolean).join('\n')"
             @click="openNote(note)"
             @contextmenu="openContextMenu($event, { type: 'note', note })"
             @pointerdown="smart && !note.isLocked && !note.loadError && beginDrag($event, 'topic', note.id, noteLabel(note))"
@@ -1398,7 +1425,10 @@ onBeforeUnmount(() => {
           >
             <span class="row-toggle placeholder"></span>
             <i class="row-icon" :class="typeIcons[note.noteType ?? ''] || 'i-mdi-file-document-outline'" :style="rowColorStyle(note.color)"></i>
-            <span class="row-label" :style="rowColorStyle(note.color)">{{ smartLabel(note, section.group) }}</span>
+            <span class="row-label" :style="rowColorStyle(note.color)">
+              {{ smartLabel(note, section.group) }}
+              <small v-if="section.key === 'recent' && formerTitle(note)" class="former-title">{{ formerTitle(note) }}</small>
+            </span>
             <i v-if="note.groupManual" class="i-mdi-pin-outline" :title="zh ? '已手动分组' : 'Manually grouped'"></i>
             <i v-if="note.isLocked" class="i-mdi-lock note-lock"></i>
           </button>
@@ -2117,6 +2147,21 @@ onBeforeUnmount(() => {
   box-shadow: var(--shadow-sm);
 }
 
+.recent-limit {
+  display: flex;
+  align-items: center;
+  align-self: stretch;
+  flex-shrink: 0;
+  padding: 0 6px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.recent-limit:hover .row-count {
+  color: var(--color-primary);
+  background: color-mix(in srgb, var(--color-primary) 12%, transparent);
+}
+
 .topic-tools {
   justify-content: space-between;
   margin: 5px 3px 3px;
@@ -2177,7 +2222,7 @@ onBeforeUnmount(() => {
   box-shadow: inset 0 0 0 1px var(--color-primary);
 }
 
-.tree-row:focus-visible, .icon-btn:focus-visible {
+.tree-row:focus-visible, .icon-btn:focus-visible, .recent-limit:focus-visible {
   outline: 2px solid var(--color-primary);
   outline-offset: -2px;
 }
@@ -2427,6 +2472,17 @@ button.tree-row {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.former-title {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--color-text-secondary);
+  font-size: 0.88em;
+  line-height: 1.35;
+  font-weight: 400;
+  padding-bottom: 4px;
 }
 
 /* 拖拽排序：目录同级排序 + 笔记同级排序 / 拖进目录 */

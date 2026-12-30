@@ -9,6 +9,7 @@ import { useDirectoryStore } from '@/stores/directoryStore'
 import { useSettingStore } from '@/stores/settingStore'
 import { useWorkspaceStore } from '@/stores/workspaceStore'
 import { useShortcuts } from '@/composables/useShortcuts'
+import { useWorkspaceSwitch } from '@/composables/useWorkspaceSwitch'
 import { useGlobalShortcut } from '@/composables/useGlobalShortcut'
 import { useTheme } from '@/composables/useTheme'
 import { adaptNoteColor } from '@/utils/noteColorTheme'
@@ -26,6 +27,7 @@ import SearchPage from '@/components/Search/SearchPage.vue'
 import TopicReviewDialog from '@/components/Sidebar/TopicReviewDialog.vue'
 import OrganizeDialog from '@/components/Sidebar/OrganizeDialog.vue'
 import FileTree from '@/components/Sidebar/FileTree.vue'
+import WorkspaceSwitcher from '@/components/Sidebar/WorkspaceSwitcher.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import PrivacyWelcome from '@/components/common/PrivacyWelcome.vue'
 import GuidePanel from '@/components/Guide/GuidePanel.vue'
@@ -35,6 +37,7 @@ import ShortcutCoach from '@/components/Guide/ShortcutCoach.vue'
 const noteStore = useNoteStore()
 const directoryStore = useDirectoryStore()
 const workspaceStore = useWorkspaceStore()
+const { reloadWorkspaceData } = useWorkspaceSwitch()
 const settingStore = useSettingStore()
 useShortcuts(openSettings, openSearchPage)
 useGlobalShortcut()
@@ -407,10 +410,18 @@ onUnmounted(() => {
       </div>
     </div>
     <div v-else class="app-content">
-      <TitleBar v-if="currentView !== 'settings'" @open-settings="openSettings" @open-search="openSearchPage" />
-      <SearchPage v-if="currentView === 'search'" @close="closeSearchPage" />
+      <TitleBar v-if="currentView !== 'settings'" :inert="workspaceStore.switching || noteStore.isLoading" @open-settings="openSettings" @open-search="openSearchPage" />
+      <div v-if="noteStore.loadError" class="index-error" role="alert">
+        <WorkspaceSwitcher />
+        <strong>{{ $t('editor.indexErrorTitle') }}</strong>
+        <span>{{ $t('editor.loadErrorDesc') }}</span>
+        <button :disabled="directoryStore.isLoading || noteStore.isLoading || workspaceStore.switching" @click="reloadWorkspaceData">
+          {{ $t('editor.retry') }}
+        </button>
+      </div>
+      <SearchPage v-else-if="currentView === 'search'" @close="closeSearchPage" />
       <Settings v-else-if="currentView === 'settings'" @back="closeSettings" />
-      <div v-else class="editor-view">
+      <div v-else class="editor-view" :inert="workspaceStore.switching || noteStore.isLoading">
         <FileTree
           v-show="sidebarVisible"
           :width="sidebarWidth"
@@ -536,6 +547,24 @@ onUnmounted(() => {
   background: transparent;
   /* 圆角 - 与原生 NSVisualEffectView 圆角 (12px) 保持一致 */
   border-radius: 12px;
+}
+
+.index-error {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  place-content: center;
+  align-items: center;
+  gap: 12px;
+  padding: 24px;
+  text-align: center;
+  font-size: 14px;
+  color: var(--color-text-secondary);
+}
+
+.index-error > button {
+  color: var(--color-primary);
+  cursor: pointer;
 }
 
 /* 加载遮罩 */

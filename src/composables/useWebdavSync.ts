@@ -292,7 +292,7 @@ async function initStatusListener(): Promise<void> {
       }
       if (p.report) {
         summaries.value = { ...summaries.value, [p.workspaceId]: summarize(p.report) }
-        if (ws) void reconcile(ws, p.report)
+        if (ws) void reconcile(ws, p.report).catch(e => console.error('[webdav] 重载失败:', e))
       }
     })
   } catch (e) {
@@ -308,14 +308,18 @@ async function initWorkspacesListener(): Promise<void> {
       const wsStore = useWorkspaceStore()
       const store = useWebdavStore()
       const prevId = wsStore.currentId
-      await wsStore.initialize(true)
-      await store.initialize(true)
-      // 如果当前所在的空间在别的设备上被移除了，initialize(true) 已切回默认空间，这里刷新数据
-      if (wsStore.currentId !== prevId) {
-        const directoryStore = useDirectoryStore()
-        const noteStore = useNoteStore()
-        await directoryStore.reload()
-        await noteStore.reload()
+      const noteStore = useNoteStore()
+      try {
+        await noteStore.flushPendingSave()
+        await wsStore.initialize(true)
+        await store.initialize(true)
+        // 如果当前所在的空间在别的设备上被移除了，initialize(true) 已切回默认空间，这里刷新数据
+        if (wsStore.currentId !== prevId) {
+          await useDirectoryStore().reload()
+          await noteStore.reload()
+        }
+      } catch (e) {
+        console.error('[webdav] 保存笔记或刷新工作空间失败:', e)
       }
     })
   } catch (e) {

@@ -3,7 +3,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useNoteStore } from '@/stores/noteStore'
 import type { Note } from '@/types/note'
-import { groupKey, isSensitive, validGroupName } from '@/utils/smartOrganize'
+import { isSensitive, validGroupName } from '@/utils/smartOrganize'
 
 const props = defineProps<{ target: Note | string }>()
 const emit = defineEmits<{ close: []; applied: [group: string] }>()
@@ -34,7 +34,7 @@ const matchedInbox = computed(() => {
   if (!creatingNew.value) return []
   const name = draft.value.trim()
   if (!validGroupName(name)) return []
-  if (store.smartGroups.some(g => groupKey(g) === groupKey(name))) return []
+  if (store.hasGroupConflict(name, parsedAliases.value)) return []
   return store.previewNewGroupMatches(name, parsedAliases.value).filter(n => n.id !== note?.id)
 })
 
@@ -51,8 +51,8 @@ function submit() {
       warning.value = zh.value ? '请使用有效的分组名称，最多 24 个字符。' : 'Enter a valid group name of up to 24 characters.'
       return
     }
-    if (store.smartGroups.some(g => g !== previous && groupKey(g) === groupKey(name))) {
-      warning.value = zh.value ? '此分组已存在。' : 'This group already exists.'
+    if (store.hasGroupConflict(name, parsedAliases.value, existingRecord.value?.id)) {
+      warning.value = zh.value ? '名称或别名已被其他分组使用，请修改后重试。' : 'Another group already uses this name or alias.'
       return
     }
   }

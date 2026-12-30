@@ -14,6 +14,8 @@ const files = new Map([['旧名.md', '原始命令'], ['AI 标题.md', '外部�
 let metadata = { version: 2, notes: [{ id: 'old', fileName: '旧名.md', title: '旧名', createdAt: 1, updatedAt: 1, isPinned: false, isLocked: false }] }
 let calls = 0
 let slow = false
+let offline = false
+let paused = null
 let groupReply = null
 let sentTopics = null
 let sentText
@@ -40,6 +42,8 @@ mockIPC(async (cmd, args) => {
     }
     case 'ai_chat_stream': {
       calls++
+      if (offline) return args.onEvent.onmessage({ type: 'error' })
+      if (paused) await new Promise(resolve => paused.push(resolve))
       if (slow) await delay(80)
       const body = JSON.parse(args.body)
       if (body.stream) sentText = body.messages[1].content
@@ -95,13 +99,28 @@ try {
   await store.flushPendingSave()
   assert.equal(files.get('我的标题.md'), '新的正文')
   const { id } = await store.createNote()
+  assert(!store.recentNotes.some(n => n.id === id))
   store.updateNote(id, { content: '一段命令' })
+  assert.equal(store.recentNotes[0].id, id)
   await nextTick()
   store.recordCopy()
   assert.equal(store.frequentNotes[0].id, id)
   store.selectNote('old')
+  await nextTick()
+  const scoreBeforeRename = store.usageScore(id)
+  assert.equal(store.recentNotes[0].id, 'old')
   await delay(100)
   assert.equal(calls, 2)
+  // 自动改名晚于切换，排到首位的是后台改名的笔记，当前选择和使用次数不受影响。
+  assert.equal(store.currentNoteId, 'old')
+  assert.equal(store.recentNotes[0].id, id)
+  assert.equal(store.recentNotes[0].title, 'AI 标题 2')
+  assert.equal(store.recentNotes[0].aliases.at(-1), '一段命令')
+  assert.equal(store.recentNotes.filter(n => n.id === id).length, 1)
+  assert(store.usageScore(id) <= scoreBeforeRename)
+  await store.reload()
+  await nextTick()
+  assert.equal(store.recentNotes[0].id, id)
   assert.equal(files.get('AI 标题 2.md'), '一段命令')
   store.updateNote(id, { content: '修改后的正文' })
   await store.flushPendingSave()
@@ -381,10 +400,18 @@ try {
   await store.applyOrganization(result.title, result.smartGroup)
   await store.reload()
   const record = lookup(multi.id).aiAnalysis
-  assert.equal(record.version, 1)
+  assert.equal(record.version, 2)
   assert.equal(record.reason, result.reason)
   assert.deepEqual(record.topics, result.topics)
   assert(!JSON.stringify(record).includes('第一段命令记录'))
+  // 旧版本可能把仅分组的分析误标为完整结果，必须重新请求一次。
+  record.version = 1
+  const legacyCalls = calls
+  await store.requestOrganize(multi.id)
+  assert.equal(calls, legacyCalls + 1)
+  assert(!store.organizationPreview.cached)
+  await store.applyOrganization(result.title, result.smartGroup)
+  assert.equal(lookup(multi.id).aiAnalysis.version, 2)
   const beforeCache = calls
   await store.requestOrganize(multi.id)
   assert.equal(calls, beforeCache)
@@ -476,6 +503,123 @@ try {
   await store.reload()
   assert.equal(lookup(dockerNote.id).smartGroup, 'Docker')
   assert.deepEqual(store.existingGroupRecord('容器')?.name, 'Docker')
+  // 同一条明确前缀在只开分组、叠加关键词、模型失败时应有相同归属。
+  settings.autoGroup = true
+  const localBefore = calls
+  const prefixOnly = await store.createNoteWithContent('Docker｜查看镜像', '')
+  await edit(prefixOnly.id, '列出本地镜像')
+  assert.equal(lookup(prefixOnly.id).smartGroup, 'Docker')
+  assert.equal(calls, localBefore)
+  settings.autoTags = true
+  Object.assign(result, { smartGroup: '资料', tags: ['镜像'] })
+  const prefixMixed = await store.createNoteWithContent('容器｜删除镜像', '')
+  await edit(prefixMixed.id, '回收镜像')
+  assert.equal(calls, localBefore + 1)
+  assert.equal(lookup(prefixMixed.id).smartGroup, 'Docker')
+  assert.equal(lookup(prefixMixed.id).groupSource, 'rule')
+  assert.deepEqual(lookup(prefixMixed.id).tags, ['镜像'])
+  await edit(prefixMixed.id, '更新回收步骤')
+  assert.equal(lookup(prefixMixed.id).suggestedGroup, undefined)
+  offline = true
+  const failed = await store.createNoteWithContent('Docker｜重启服务', '')
+  await edit(failed.id, '重启命令')
+  assert.equal(lookup(failed.id).smartGroup, 'Docker')
+  assert.equal(lookup(failed.id).aiAnalysis, undefined)
+  assert.equal(lookup(failed.id).tags, undefined)
+  const manualFallback = await store.createNoteWithContent('Docker｜更新服务', '更新命令')
+  await store.requestOrganize(manualFallback.id)
+  assert(store.organizationPreview.localOnly)
+  assert.equal(store.organizationPreview.result.smartGroup, 'Docker')
+  assert.equal(lookup(manualFallback.id).smartGroup, undefined)
+  await store.applyOrganization('不应改名', 'Docker')
+  assert.equal(lookup(manualFallback.id).title, 'Docker｜更新服务')
+  assert.equal(lookup(manualFallback.id).smartGroup, 'Docker')
+  assert.equal(lookup(manualFallback.id).tags, undefined)
+  offline = false
+
+  // 请求交错期间新建空白笔记、另一篇完成归组，都不应令剩余请求失效。
+  const concurrent = [await store.createNoteWithContent('备忘甲', ''), await store.createNoteWithContent('备忘乙', '')]
+  paused = []
+  for (const draft of concurrent) {
+    store.updateNote(draft.id, { content: '会议内容' + draft.id })
+    store.finishDraft(draft.id)
+  }
+  for (let i = 0; paused.length < 2 && i < 100; i++) await delay(10)
+  assert.equal(paused.length, 2)
+  await store.createNote()
+  for (const resume of paused) {
+    resume()
+    await delay(40)
+  }
+  paused = null
+  await store.flushPendingSave()
+  await store.reload()
+  for (const draft of concurrent) {
+    assert.equal(lookup(draft.id).smartGroup, '资料')
+    assert.deepEqual(lookup(draft.id).tags, ['镜像'])
+  }
+
+  // 如果请求期间新建分组，需要按新名称重新匹配，不能写回过期建议。
+  settings.autoTags = false
+  const updatedGroup = await store.createNoteWithContent('新系列｜第一篇', '')
+  paused = []
+  store.updateNote(updatedGroup.id, { content: '新的主题' })
+  store.finishDraft(updatedGroup.id)
+  for (let i = 0; !paused.length && i < 100; i++) await delay(10)
+  assert.equal(paused.length, 1)
+  assert(store.createSmartGroup('新系列'))
+  paused[0]()
+  paused = null
+  for (let i = 0; !lookup(updatedGroup.id).smartGroup && i < 100; i++) await delay(10)
+  assert.equal(lookup(updatedGroup.id).smartGroup, '新系列')
+  assert.equal(lookup(updatedGroup.id).groupSource, 'rule')
+
+  // 换正文后只做分组，不得把原有标题与标签认作对新正文的分析。
+  settings.autoTags = settings.autoGroup = false
+  const changed = await store.createNote()
+  await edit(changed.id, '查询日志')
+  Object.assign(result, { title: '查看旧日志', tags: ['旧日志'], topics: ['查看旧日志'] })
+  await store.requestOrganize(changed.id)
+  await store.applyOrganization(result.title, result.smartGroup)
+  assert(lookup(changed.id).aiAnalysis.contentRulesHash)
+  settings.autoGroup = true
+  Object.assign(result, { title: '备份数据库', tags: ['数据库'], topics: ['导出数据'] })
+  await edit(changed.id, '导出数据备份')
+  assert.deepEqual(lookup(changed.id).aiAnalysis.topics, ['导出数据'])
+  assert(!lookup(changed.id).aiAnalysis.contentRulesHash)
+  const beforeReopen = calls
+  await store.requestOrganize(changed.id)
+  assert.equal(calls, beforeReopen + 1)
+  assert.equal(store.organizationPreview.result.title, '备份数据库')
+  assert.deepEqual(store.organizationPreview.result.tags, ['数据库'])
+  store.closeOrganization()
+  settings.autoGroup = false
+  const imported = await store.createNoteWithContent('导入的旧名', '导入正文')
+  store.selectNote(changed.id)
+  await nextTick()
+  assert(await store.renameNoteFile(imported.id, '手动改名'))
+  assert.equal(store.recentNotes[0].id, imported.id)
+  assert.equal(store.recentNotes[0].aliases.at(-1), '导入的旧名')
+  assert(!store.frequentNotes.some(n => n.id === imported.id))
+  await store.requestOrganize(changed.id)
+  await store.applyOrganization('', '', { name: false, group: false, tags: true })
+  assert.equal(store.recentNotes[0].id, imported.id)
+  const namedBlank = await store.createNote()
+  assert(!store.recentNotes.some(n => n.id === namedBlank.id))
+  assert(await store.renameNoteFile(namedBlank.id, '已命名的草稿'))
+  assert.equal(store.recentNotes[0].id, namedBlank.id)
+  settings.smartOrganizeEnabled = false
+  const untracked = await store.createNote()
+  await nextTick()
+  const beforeManual = local.get('note-usage:icloud')
+  await store.renameNoteFile(imported.id, '关闭时改名')
+  assert.equal(local.get('note-usage:icloud'), beforeManual)
+  settings.smartOrganizeEnabled = true
+  store.updateNote(untracked.id, { content: '开启后才写入' })
+  assert.equal(store.recentNotes[0].id, untracked.id)
+  await store.flushPendingSave()
+  console.log('最近使用通过，覆盖新建、导入、切走后 AI 改名、手动改名、旧名、频率、总开关和重载')
+  console.log('本地分组优先、模型失败、交错响应与部分缓存失效通过')
   console.log('新架构回归通过：本地确定性直通、旧建议转正、防误伤、分组画像、无副作用改名、建组即时收编与持久化')
   console.log('JSON 要点、缓存命中、强制重算、规则与内外部修改失效通过')
   console.log('目录继承、空组管理、确认与忽略、手动保护通过')

@@ -15,15 +15,20 @@ const dialog = ref<HTMLDialogElement>()
 const title = ref('')
 const group = ref('')
 const note = store.activeNotes.find(n => n.id === preview.value?.id)
-const onlyGroup = computed(() => !!preview.value?.groupOnly)
+const onlyGroup = computed(() => !!preview.value?.groupOnly || !!preview.value?.localOnly)
 const busy = computed(() => preview.value?.applying || preview.value?.groupLoading)
 const options = ref({
-  name: !onlyGroup.value && note?.titleSource !== 'manual' && !note?.isPinned,
-  group: onlyGroup.value || !note?.groupManual,
+  name: false,
+  group: false,
   groupPicked: false,
   createGroup: false,
-  tags: !onlyGroup.value,
+  tags: false,
 })
+watch(onlyGroup, only => {
+  options.value.name = !only && note?.titleSource !== 'manual' && !note?.isPinned
+  options.value.tags = !only
+  options.value.group = only || !note?.groupManual
+}, { immediate: true })
 const recommended = computed(() => {
   const name = preview.value?.result?.smartGroup
   if (!name || !validGroupName(name) || (note && isGroupRejected(note, name))) return ''
@@ -97,12 +102,13 @@ function cancel() {
   <dialog v-if="preview" ref="dialog" aria-labelledby="organize-dialog-title" @cancel.prevent="cancel" @keydown.stop>
     <form @submit.prevent="!busy && !warning && !preview.error && store.applyOrganization(title, group, options)">
       <header>
-        <h2 id="organize-dialog-title"><i class="i-mdi-creation"></i>{{ onlyGroup ? (zh ? 'AI 分组建议' : 'Suggest a group') : (zh ? 'AI 智能整理' : 'Organize with AI') }}</h2>
+        <h2 id="organize-dialog-title"><i class="i-mdi-creation"></i>{{ preview.groupOnly ? (zh ? 'AI 分组建议' : 'Suggest a group') : (zh ? 'AI 智能整理' : 'Organize with AI') }}</h2>
         <p class="original" :title="preview.original">{{ preview.original }}{{ preview.cached ? (zh ? ' · 已复用上次分析' : ' · Reused previous analysis') : '' }}</p>
       </header>
       <p v-if="preview.error" role="alert">{{ preview.error }}</p>
       <p v-else-if="!preview.result" role="status">{{ zh ? '正在生成建议…' : 'Generating suggestions…' }}</p>
       <div v-else class="changes">
+        <p v-if="preview.localOnly" role="status">{{ zh ? 'AI 未完成整理，可单独应用分组。关键词保持不变。' : 'AI did not finish. You can still apply the group. Keywords stay unchanged.' }}</p>
         <div v-if="!onlyGroup" class="change">
           <label><input type="checkbox" v-model="options.name" :disabled="preview.applying" />{{ zh ? '改名' : 'Rename' }}</label>
           <input v-model="title" type="text" :aria-label="zh ? '笔记名称' : 'Note name'" maxlength="50"
@@ -157,7 +163,7 @@ function cancel() {
       <p v-if="preview.result && !preview.error" aria-live="polite">{{ notice }}</p>
       <footer>
         <button type="button" :disabled="preview.applying" @click="cancel">{{ t('common.cancel') }}</button>
-        <button v-if="preview.error || (preview.result && !onlyGroup)" type="button" :disabled="busy" @click="onlyGroup ? store.requestGroupSuggestion(preview.id) : store.requestOrganize(preview.id, true)">
+        <button v-if="preview.error || (preview.result && !preview.groupOnly)" type="button" :disabled="busy" @click="preview.groupOnly ? store.requestGroupSuggestion(preview.id) : store.requestOrganize(preview.id, true)">
           {{ zh ? '重新生成' : 'Regenerate' }}
         </button>
         <button v-if="preview.result && !preview.error" class="primary" :disabled="!!warning || busy">

@@ -167,10 +167,19 @@ async function requestJson(content: string, instructions: string, settings: Mode
   }
 }
 
-export function validLabel(value: unknown): value is string {
-  return typeof value === 'string' && !!value.trim() && value.length <= 50
+function validText(value: unknown, maxLength = Infinity): value is string {
+  return typeof value === 'string' && !!value.trim() && value.length <= maxLength
     && !/[\x00-\x1f\x7f\u200b-\u200f\u2028-\u202e\u2066-\u2069]|\b(?:\d{1,3}\.){3}\d{1,3}\b|[/\\]/.test(value)
     && !isSensitive(value) && !/[\w+=-]{30,}/.test(value)
+}
+
+export function validLabel(value: unknown): value is string {
+  return validText(value, 50)
+}
+
+export function normalizeDescription(value: unknown): string | undefined {
+  const text = typeof value === 'string' ? value.trim() : ''
+  return validText(text, 80) ? text : undefined
 }
 
 export function validGroupName(name: string): boolean {
@@ -184,29 +193,47 @@ export function groupKey(name: string) {
   return name.normalize('NFKC').toLowerCase().replace(/\s+/g, '')
 }
 
+/** 正式名称始终优先。多组共用的别名记为 null，既不能自动归类，也不能建议用它新建组。 */
+export function indexGroups<T extends GroupContextInput>(groups: T[]): Map<string, T | null> {
+  const names = new Map<string, T>()
+  for (const group of groups) {
+    if (!validGroupName(group?.name)) continue
+    const key = groupKey(group.name)
+    if (!names.has(key)) names.set(key, group)
+  }
+  const index = new Map<string, T | null>(names)
+  for (const group of names.values()) {
+    if (!Array.isArray(group.aliases)) continue
+    for (const alias of group.aliases) {
+      if (!validGroupName(alias)) continue
+      const key = groupKey(alias)
+      if (names.has(key)) continue
+      const owner = index.get(key)
+      if (owner === undefined) index.set(key, group)
+      else if (owner !== group) index.set(key, null)
+    }
+  }
+  return index
+}
+
 function grouping(groups: GroupCatalogInput, settings: ModelSettings, groupExamples: Record<string, string[]> = {}) {
-  const names = new Map<string, string>()
-  const aliasToName = new Map<string, string>()
+  const entries = groups.map(item => typeof item === 'string' ? { name: item } : item)
+  const index = indexGroups(entries)
   const existing: Record<string, unknown>[] = []
-  for (const item of groups) {
-    const rawName = typeof item === 'string' ? item : item?.name
-    if (!rawName || !validGroupName(rawName)) continue
-    const key = groupKey(rawName)
-    if (names.has(key)) continue
-    const canonical = rawName.trim()
-    names.set(key, canonical)
+  for (const [i, item] of entries.entries()) {
+    if (!validGroupName(item?.name) || index.get(groupKey(item.name)) !== item) continue
+    const canonical = item.name.trim()
     const entry: Record<string, unknown> = { name: canonical }
-    if (typeof item === 'string') {
+    if (typeof groups[i] === 'string') {
       const examples = groupExamples[canonical]
       entry.examples = Array.isArray(examples) ? examples.filter(validLabel).slice(0, 3) : []
     } else {
-      const aliases = Array.isArray(item.aliases) ? item.aliases.filter(validGroupName).map(s => s.trim()).slice(0, 6) : []
-      for (const alias of aliases) {
-        const ak = groupKey(alias)
-        if (ak && !names.has(ak) && !aliasToName.has(ak)) aliasToName.set(ak, canonical)
-      }
+      const aliases = Array.isArray(item.aliases)
+        ? item.aliases.filter(alias => validGroupName(alias) && index.get(groupKey(alias)) === item).map(s => s.trim()).slice(0, 6)
+        : []
       if (aliases.length) entry.aliases = aliases
-      if (item.description && validLabel(item.description.slice(0, 50))) entry.description = item.description.trim().slice(0, 80)
+      const description = normalizeDescription(item.description)
+      if (description) entry.description = description
       const keywords = Array.isArray(item.keywords) ? item.keywords.filter(validLabel).map(s => s.trim()).slice(0, 6) : []
       if (keywords.length) entry.keywords = keywords
       const examples = Array.isArray(item.examples)
@@ -224,9 +251,11 @@ function grouping(groups: GroupCatalogInput, settings: ModelSettings, groupExamp
 ${suggest ? '仅在没有合适分组时推荐简短的新组名，一篇也可建议。新组只供用户确认。' : '只允许使用已有组名，禁止推荐新组。'}`
   function resolveName(name: string) {
     const key = groupKey(name)
-    return names.get(key) ?? aliasToName.get(key) ?? (suggest && !['其他', '未分类', '综合', '杂项'].includes(key) ? name.trim() : '')
+    const match = index.get(key)
+    if (match === null) return ''
+    return match?.name.trim() ?? (suggest && !['其他', '未分类', '综合', '杂项'].includes(key) ? name.trim() : '')
   }
-  return { names, aliasToName, instructions, resolveName }
+  return { index, instructions, resolveName }
 }
 
 function recommendation(proposed: unknown, reason: unknown, resolveName: (name: string) => string) {
@@ -288,26 +317,66 @@ smartGroup 是主题名，最长 24 字。信息不足或无法推荐时返回�
   }
 }
 
+/** 批量整理时仅摘录未标注草稿的说明文字，跳过代码块、路径、网址、IP 和疑似凭据。 */
+export function buildSafeExcerpt(content: string, maxLength = 120): string | undefined {
+  if (!content || maxLength <= 0) return undefined
+  const safeLines: string[] = []
+  let fence = ''
+  let skipValue = false
+  for (const rawLine of content.split('\n')) {
+    const line = rawLine.replace(/[\u200b-\u200d\ufeff]/g, '').trim()
+    if (!line) continue
+    if (fence) {
+      if (line.startsWith(fence)) fence = ''
+      continue
+    }
+    const marker = line.match(/^(?:`{3,}|~{3,})/)
+    if (marker) {
+      fence = marker[0]
+      continue
+    }
+    if (skipValue) {
+      skipValue = false
+      continue
+    }
+    // 兼顾密码标签与值分行书写的情况。
+    skipValue = /[:：=]$/.test(line) && isSensitive(line + 'x')
+    if (skipValue || !validText(line) || (/^[\x21-\x7e]+$/.test(line) && /[\d@!$%]/.test(line))) continue
+    const clean = line
+      .replace(/^\s*#{1,6}\s+/, '')
+      .replace(/^\s*(?:[-*+]|\d+[.)])\s+/, '')
+      .replace(/[*_`~]/g, '')
+      .trim()
+    if (!clean) continue
+    safeLines.push(clean)
+    if (safeLines.join(' ').length >= maxLength) break
+  }
+  const merged = safeLines.join(' ').replace(/\s+/g, ' ').trim()
+  if (!merged) return undefined
+  const clipped = Array.from(merged).slice(0, maxLength).join('').trim()
+  return validText(clipped) ? clipped : undefined
+}
+
 interface TopicMatch { group: string; ids: string[]; reason?: string }
 
 export async function discoverTopics(
-  items: { id: string; title: string; tags: string[]; topics?: string[]; excerpt?: string; noteType?: string; currentGroup?: string }[],
+  items: { id: string; title: string; tags: string[]; topics?: string[]; excerpt?: string; noteType?: string; currentGroup?: string; isLocked?: boolean }[],
   groups: GroupCatalogInput,
   settings: ModelSettings,
   signal: AbortSignal,
   groupExamples: Record<string, string[]> = {},
 ): Promise<TopicMatch[]> {
-  const { names, aliasToName, instructions, resolveName } = grouping(groups, settings, groupExamples)
+  const { index: groupIndex, instructions, resolveName } = grouping(groups, settings, groupExamples)
   // 只发送白名单字段与本次编号，不发送笔记 ID、完整正文、原路径或历史名。
-  const safe = items.filter(item => validLabel(item.title))
-  if (!safe.length || (!names.size && settings.autoDiscoverGroups === false)) return []
+  const safe = items.filter(item => !item.isLocked && validLabel(item.title))
+  if (!safe.length || (!groupIndex.size && settings.autoDiscoverGroups === false)) return []
   const input = safe.map(({ title, tags, topics, excerpt, noteType, currentGroup }, index) => ({
     id: index + 1, title, tags: tags.filter(validLabel).slice(0, 8),
     topics: topics?.length ? topics.filter(validLabel).slice(0, 4) : undefined,
-    excerpt: excerpt && !isSensitive(excerpt) ? excerpt.slice(0, 120) : undefined,
+    excerpt: excerpt && !currentGroup && !tags.length && !topics?.length ? buildSafeExcerpt(excerpt) : undefined,
     noteType: noteType && NOTE_TYPES.includes(noteType) ? noteType : undefined,
     currentGroup: currentGroup && validGroupName(currentGroup)
-      ? (names.get(groupKey(currentGroup)) ?? aliasToName.get(groupKey(currentGroup)))
+      ? groupIndex.get(groupKey(currentGroup))?.name.trim()
       : undefined,
   }))
   const prompt = `${instructions}

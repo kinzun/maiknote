@@ -39,7 +39,7 @@ export function useWorkspaceSwitch() {
   }
 
   async function switchWorkspace(id: string): Promise<void> {
-    if (id === ws.currentId) return
+    if (id === ws.currentId || ws.switching || noteStore.isLoading) return
     if (!ws.byId(id)) return
     ws.switching = true
     // 兜底：某个 await 万一卡住（iCloud 目录偶尔会），switching 会永远为 true，
@@ -52,6 +52,9 @@ export function useWorkspaceSwitch() {
       await noteStore.flushPendingSave()
       ws.setCurrent(id)
       await reloadWorkspaceData()
+    } catch (e) {
+      pendingCycle = 0
+      console.error('保存笔记或切换空间失败:', e)
     } finally {
       clearTimeout(watchdog)
       ws.switching = false
@@ -186,10 +189,19 @@ export function useWorkspaceSwitch() {
    */
   async function removeWorkspace(id: string): Promise<void> {
     const wasCurrent = ws.currentId === id
-    if (wasCurrent) await noteStore.flushPendingSave()
-    // ws.remove 会把当前空间切回 iCloud
-    await ws.remove(id)
-    if (wasCurrent) await reloadWorkspaceData()
+    if (!wasCurrent) return ws.remove(id)
+    if (ws.switching || noteStore.isLoading) return
+    ws.switching = true
+    try {
+      await noteStore.flushPendingSave()
+      // ws.remove 会把当前空间切回 iCloud
+      await ws.remove(id)
+      await reloadWorkspaceData()
+    } catch (e) {
+      console.error('保存笔记或移除空间失败:', e)
+    } finally {
+      ws.switching = false
+    }
   }
 
   /** 界面显示用名字：iCloud 空间固定「默认空间」（跟随语言） */

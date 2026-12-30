@@ -1,4 +1,4 @@
-import { ref, watch, type Ref } from 'vue'
+import { computed, ref, watch, type Ref } from 'vue'
 import { useSettingStore } from '@/stores/settingStore'
 import { useWorkspaceStore } from '@/stores/workspaceStore'
 import type { Note } from '@/types/note'
@@ -25,6 +25,7 @@ interface Preview {
   id: string
   original: string
   groupOnly?: boolean
+  localOnly?: boolean
   cached?: boolean
   groupLoading?: boolean
   groupError?: string
@@ -116,14 +117,13 @@ export function useNoteOrganization(
     }
   }, { flush: 'sync' })
 
-  function groupSchemaForHash() {
-    return topics.groupList.value.map(g => ({
-      id: g.id,
-      name: g.name,
-      aliases: g.aliases ?? [],
-      description: g.description ?? '',
-    }))
-  }
+  // 其他笔记进入分组会更新画像，但不改变当前任务依赖的分组定义。
+  const groupSchema = computed(() => topics.groupList.value.map(g => ({
+    id: g.id,
+    name: g.name,
+    aliases: g.aliases?.slice() ?? [],
+    description: g.description ?? '',
+  })))
 
   async function apply(id: string, result: Organization, options: Options, valid: () => boolean,
     manual?: { title: string; group: string }, groupSource: 'rule' | 'ai' = 'ai') {
@@ -160,20 +160,20 @@ export function useNoteOrganization(
     }
 
     // 两层缓存解耦：内容提取摘要与分组摘要独立持久化，避免建组/改名造成正文缓存全失效。
-    if (options.name || options.tags || options.group) {
+    // 仅应用本地归类不应把旧标题、标签或推理结果登记为刚生成的内容。
+    if (options.name || options.tags || (options.group && groupSource === 'ai')) {
       const contentHash = note.aiAnalysis?.contentHash ?? await analysisHash(note.content)
       if (contentHash) {
-        const contentComplete = Boolean(
-          (options.name || note.titleSource === 'ai')
-          && (options.tags || note.tags?.length)
-          && (result.noteType || note.noteType)
-          && (!options.name || patch.titleSource === 'ai'),
-        )
-        const groupComplete = Boolean(options.group && !options.groupPicked && !isLockedGroup(note))
-        const cHash = contentComplete ? await contentRulesHash(settings.settings) : note.aiAnalysis?.contentRulesHash
-        const gHash = groupComplete ? await groupRulesHash(settings.settings, groupSchemaForHash()) : note.aiAnalysis?.groupRulesHash
+        const prior = note.aiAnalysis?.version === 2 ? note.aiAnalysis : undefined
+        const contentComplete = options.name && patch.titleSource === 'ai' && options.tags
+          && (patch.noteType ?? note.noteType) === result.noteType
+        const groupComplete = options.group && !options.groupPicked && !isLockedGroup(note)
+        const cHash = contentComplete ? await contentRulesHash(settings.settings)
+          : options.name || options.tags ? undefined : prior?.contentRulesHash
+        const gHash = groupComplete ? await groupRulesHash(settings.settings, groupSchema.value)
+          : options.group ? undefined : prior?.groupRulesHash
         patch.aiAnalysis = {
-          version: 1,
+          version: 2,
           contentHash,
           model: settings.settings.aiModel,
           analyzedAt: manual && preview.value?.cached && note.aiAnalysis ? note.aiAnalysis.analyzedAt : Date.now(),
@@ -212,52 +212,50 @@ export function useNoteOrganization(
     requests.set(id, controller)
     const { content, updatedAt, title, directoryId, groupLock, groupManual, groupId, smartGroup, titleSource } = note
     const space = workspace.currentId
-    const profiles = groupProfiles.value
-    const valid = () => settings.settings.smartOrganizeEnabled && !controller.signal.aborted && !workspace.switching && space === workspace.currentId
-      && groupProfiles.value === profiles && active.value.includes(note) && !note.isLocked && !note.loadError && note.directoryId === directoryId
+    const autoOpts = automatic(note)
+    const wantGroup = manual || autoOpts.group
+    const schema = wantGroup ? groupSchema.value : undefined
+    const validNote = () => settings.settings.smartOrganizeEnabled && !controller.signal.aborted && !workspace.switching && space === workspace.currentId
+      && active.value.includes(note) && !note.isLocked && !note.loadError && note.directoryId === directoryId
       && note.groupLock === groupLock && note.groupManual === groupManual && note.groupId === groupId
       && note.smartGroup === smartGroup && note.titleSource === titleSource
       && note.updatedAt === updatedAt && note.content === content && note.title === title && (manual || canAuto(note))
 
+    const valid = () => validNote() && (!schema || groupSchema.value === schema)
+
     try {
       await flush()
       if (!valid()) throw new Error('笔记已变更，请重新生成。')
-      const autoOpts = automatic(note)
-      const wantGroup = manual || autoOpts.group
-      const localHit = wantGroup && !force
+      const profiles = wantGroup ? groupProfiles.value : []
+      const localHit = wantGroup && !(force && groupOnly)
         ? matchGroupLocally(note, topics.groupList.value, {
           ignoreLock: manual && groupOnly,
+          ignoreCurrentGroup: !manual,
           learnedPrefixes: topics.learnedPrefixes.value,
         })
         : null
 
-      // 自动整理仅开启“自动分组”且本地确定性规则命中已有组：0ms 直接归入，零 AI 调用！
-      if (!manual && !autoOpts.name && !autoOpts.tags && autoOpts.group && localHit) {
-        const localResult: Organization = {
-          title,
-          tags: note.tags ?? [],
-          noteType: note.noteType ?? '',
-          topics: note.aiAnalysis?.topics,
-          smartGroup: localHit.group.name,
-          reason: localHit.reason,
-        }
-        if (!await apply(id, localResult, autoOpts, valid, undefined, 'rule')) {
-          if (valid()) hint('未应用智能分组，请检查笔记保存状态。')
+      const localResult = localHit && {
+        title, tags: note.tags ?? [], noteType: note.noteType ?? '', topics: note.aiAnalysis?.topics,
+        smartGroup: localHit.group.name, reason: localHit.reason,
+      }
+      if (!manual && !autoOpts.name && !autoOpts.tags && localResult) {
+        if (localHit.group.id === note.groupId) return
+        if (!await apply(id, localResult, autoOpts, valid, undefined, 'rule') && valid()) {
+          hint('未应用本地分组，请检查笔记保存状态。')
         }
         return
       }
 
       const analysis = note.aiAnalysis
-      const currentContentHash = analysis?.contentRulesHash ? await contentRulesHash(settings.settings) : undefined
       const contentCached = Boolean(
-        manual && !groupOnly && !force
-        && analysis?.contentRulesHash && analysis.contentRulesHash === currentContentHash
+        manual && !groupOnly && !force && analysis?.version === 2
+        && analysis.contentRulesHash && analysis.contentRulesHash === await contentRulesHash(settings.settings)
         && note.titleSource === 'ai' && note.noteType && note.tags?.length,
       )
-      const currentGroupHash = analysis?.groupRulesHash ? await groupRulesHash(settings.settings, groupSchemaForHash()) : undefined
       const groupCached = Boolean(
         contentCached && !isLockedGroup(note) && !note.rejectedGroups?.length && !note.ignoredGroup
-        && analysis?.groupRulesHash && analysis.groupRulesHash === currentGroupHash
+        && analysis?.groupRulesHash && analysis.groupRulesHash === await groupRulesHash(settings.settings, groupSchema.value)
         && ((note.groupSuggestion?.name ?? note.suggestedGroup ?? note.smartGroup ?? '') === (analysis.group ?? '')),
       )
       if (!valid()) throw new Error('笔记已变更，请重新生成。')
@@ -268,16 +266,9 @@ export function useNoteOrganization(
 
       if (groupOnly) {
         const topicsList = previous?.topics ?? analysis?.topics
-        if (localHit && !previous && !force) {
+        if (localResult && !previous) {
           resultSource = 'rule'
-          result = {
-            title,
-            tags: note.tags ?? [],
-            noteType: note.noteType ?? '',
-            topics: topicsList,
-            smartGroup: localHit.group.name,
-            reason: localHit.reason,
-          }
+          result = localResult
         } else {
           const recommendation = await suggestGroup(
             content,
@@ -296,17 +287,10 @@ export function useNoteOrganization(
             ...recommendation,
           }
         }
-      } else if (contentCached && localHit) {
+      } else if (contentCached && localResult) {
         reusedCache = true
         resultSource = 'rule'
-        result = {
-          title,
-          tags: note.tags!,
-          noteType: note.noteType!,
-          topics: analysis!.topics,
-          smartGroup: localHit.group.name,
-          reason: localHit.reason,
-        }
+        result = localResult
       } else if (groupCached) {
         reusedCache = true
         result = {
@@ -337,22 +321,31 @@ export function useNoteOrganization(
           ...recommendation,
         }
       } else {
-        result = await organizeNote(
-          content,
-          settings.settings,
-          controller.signal,
-          wantGroup ? profiles : [],
-          {},
-          collectRecentTitles(active.value, note.id),
-        )
-        // 若 AI 生成的新标题或标签触发了明确本地规则（且 AI 未分入已有组），优先用确定性规则兜底
+        try {
+          result = await organizeNote(content, settings.settings, controller.signal, profiles, {},
+            manual || autoOpts.name ? collectRecentTitles(active.value, note.id) : [])
+        } catch (error) {
+          if (!localResult || !valid()) throw error
+          if (manual) {
+            if (preview.value?.id !== id) return
+            previewValid = valid
+            Object.assign(preview.value, {
+              localOnly: true, groupSource: 'rule', groupReason: localResult.reason, result: localResult,
+            })
+          } else {
+            const ok = await apply(id, localResult, { name: false, group: true, tags: false }, valid, undefined, 'rule')
+            if (!controller.signal.aborted) hint(ok ? '已保留本地分组结果，AI 命名或关键词未更新。' : '本地分组未保存，请检查笔记状态。')
+          }
+          return
+        }
+        // 原笔记的规则命中与批量整理一致。新生成的标题仅用于补全缺失的归属。
         if (wantGroup) {
           const postHit = localHit ?? matchGroupLocally(
             { ...note, title: result.title, tags: result.tags },
             topics.groupList.value,
             { ignoreLock: manual, learnedPrefixes: topics.learnedPrefixes.value },
           )
-          if (postHit && (!result.smartGroup || !existingGroupRecord(result.smartGroup))) {
+          if (postHit && (localHit || !result.smartGroup || !existingGroupRecord(result.smartGroup))) {
             result.smartGroup = postHit.group.name
             result.reason = postHit.reason
             resultSource = 'rule'
@@ -382,6 +375,7 @@ export function useNoteOrganization(
     } finally {
       if (requests.get(id) === controller) {
         requests.delete(id)
+        if (!manual && schema && validNote() && groupSchema.value !== schema) schedule(id, 700)
         if (preview.value?.id === id) preview.value.groupLoading = false
       }
     }
@@ -392,7 +386,7 @@ export function useNoteOrganization(
     if (!draft?.result || draft.applying || draft.groupLoading) return
     draft.applying = true
     try {
-      const selected = draft.groupOnly ? { ...options, name: false, tags: false } : options
+      const selected = draft.groupOnly || draft.localOnly ? { ...options, name: false, tags: false } : options
       const ok = await apply(draft.id, draft.result, selected, previewValid, { title, group }, draft.groupSource ?? 'ai')
       if (ok) closeOrganization()
       else draft.error = '笔记已变化或名称不可用，请检查后重新生成。'

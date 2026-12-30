@@ -2,12 +2,11 @@ import { computed, ref, watch, type Ref } from 'vue'
 import { useWorkspaceStore } from '@/stores/workspaceStore'
 import { useSettingStore } from '@/stores/settingStore'
 import type { Directory, GroupLock, GroupSource, Note, SmartGroup } from '@/types/note'
-import { discoverTopics, groupKey, validGroupName } from '@/utils/smartOrganize'
+import { discoverTopics, groupKey, indexGroups, validGroupName, validLabel } from '@/utils/smartOrganize'
 import {
   buildGroupProfiles,
   buildLearnedPrefixes,
   buildSafeExcerpt,
-  findGroupByNameOrAlias,
   isGroupRejected,
   matchGroupLocally,
   normalizeAliases,
@@ -33,6 +32,7 @@ export interface TopicReview {
   reasons?: Record<string, string>
   loading?: boolean
   aiPending?: boolean
+  aiError?: string
   applying?: boolean
   error?: string
   items?: TopicReviewItem[]
@@ -63,6 +63,7 @@ export function useNoteTopics(active: Ref<Note[]>, save: () => void, flush: () =
   const workspace = useWorkspaceStore()
   const settings = useSettingStore()
   const catalog = ref<SmartGroup[]>([])
+  const groupIndex = computed(() => indexGroups(catalog.value))
   const groupList = computed(() => catalog.value.slice().sort((a, b) => a.name.localeCompare(b.name, 'zh-CN')))
   const smartGroups = computed(() => groupList.value.map(g => g.name))
   const review = ref<TopicReview | null>(null)
@@ -87,12 +88,8 @@ export function useNoteTopics(active: Ref<Note[]>, save: () => void, flush: () =
     note.suggestedGroup = undefined
   }
 
-  function clearRejected(note: Note, targetKey?: string) {
-    if (!targetKey) {
-      note.rejectedGroups = undefined
-      note.ignoredGroup = undefined
-      return
-    }
+  function clearRejected(note: Note, targetKey: string) {
+    if (!note.rejectedGroups?.length && !note.ignoredGroup) return
     const remaining = [...rejectedGroupKeys(note)].filter(k => k !== targetKey)
     note.rejectedGroups = remaining.length ? remaining : undefined
     if (note.ignoredGroup && groupKey(note.ignoredGroup) === targetKey) note.ignoredGroup = undefined
@@ -112,11 +109,16 @@ export function useNoteTopics(active: Ref<Note[]>, save: () => void, flush: () =
   }
 
   function existingGroupRecord(name: string): SmartGroup | undefined {
-    return findGroupByNameOrAlias(catalog.value, name)
+    return groupIndex.value.get(groupKey(name)) ?? undefined
   }
 
   function existingGroup(name: string): string | undefined {
     return existingGroupRecord(name)?.name
+  }
+
+  function hasGroupConflict(name: string, aliases: string[], exceptId?: string) {
+    const index = exceptId ? indexGroups(catalog.value.filter(g => g.id !== exceptId)) : groupIndex.value
+    return [name, ...aliases].some(label => index.has(groupKey(label)))
   }
 
   function assignGroup(
@@ -129,7 +131,7 @@ export function useNoteTopics(active: Ref<Note[]>, save: () => void, flush: () =
     note.groupSource = group ? (options.source ?? (options.lock === 'manual' ? 'manual' : 'ai')) : undefined
     note.groupReason = group ? options.reason : undefined
     clearSuggestion(note)
-    clearRejected(note)
+    if (group) clearRejected(note, groupKey(group.name))
     setLock(note, options.lock)
   }
 
@@ -183,6 +185,7 @@ export function useNoteTopics(active: Ref<Note[]>, save: () => void, flush: () =
       for (const n of active.value) ensure(n.smartGroup, { source: 'ai' })
     }
 
+    const loadedGroups = indexGroups([...byId.values()])
     for (const note of active.value) {
       // 同步旧版拒绝记录到 rejectedGroups
       const rejected = [...rejectedGroupKeys(note)]
@@ -202,9 +205,10 @@ export function useNoteTopics(active: Ref<Note[]>, save: () => void, flush: () =
 
       let resolved = note.groupId ? byId.get(note.groupId) : undefined
       if (!resolved && note.smartGroup) {
-        resolved = byKey.get(groupKey(note.smartGroup))
-          ?? [...byId.values()].find(g => g.aliases?.some(a => groupKey(a) === groupKey(note.smartGroup!)))
-          ?? ensure(note.smartGroup, { source: 'ai' })
+        const match = loadedGroups.get(groupKey(note.smartGroup))
+        // 历史别名指向多个组时保留原记录，不能擅自选组或以别名建组。
+        if (match === null) continue
+        resolved = match ?? ensure(note.smartGroup, { source: 'ai' })
       }
       if (resolved) {
         note.groupId = resolved.id
@@ -230,12 +234,13 @@ export function useNoteTopics(active: Ref<Note[]>, save: () => void, flush: () =
   }
 
   function createSmartGroup(raw: string, options: CreateGroupOptions = {}): boolean {
-    if (!settings.settings.smartOrganizeEnabled || workspace.switching || !validGroupName(raw) || existingGroupRecord(raw)) {
+    if (!settings.settings.smartOrganizeEnabled || workspace.switching || !validGroupName(raw)) {
       return false
     }
     const name = raw.trim()
     const now = Date.now()
     const aliases = normalizeAliases(options.aliases, name)
+    if (hasGroupConflict(name, aliases)) return false
     const description = normalizeDescription(options.description)
     const record: SmartGroup = {
       id: crypto.randomUUID(),
@@ -248,7 +253,7 @@ export function useNoteTopics(active: Ref<Note[]>, save: () => void, flush: () =
     }
     catalog.value.push(record)
     // 用户主动创建了该分组：自动解除历史同名拒绝拦截，允许相关笔记归入
-    purgeRejectedForGroup(name, aliases)
+    if (record.source === 'user') purgeRejectedForGroup(name, aliases)
 
     if (options.adoptIds?.length) {
       const idSet = new Set(options.adoptIds)
@@ -305,16 +310,13 @@ export function useNoteTopics(active: Ref<Note[]>, save: () => void, flush: () =
 
     const nextName = patch.name !== undefined ? patch.name.trim() : target.name
     if (!validGroupName(nextName)) return false
-    const conflict = catalog.value.find(g => g.id !== target.id && groupKey(g.name) === groupKey(nextName))
-    if (conflict) return false
+    const aliases = normalizeAliases(patch.aliases ?? target.aliases, nextName)
+    if (hasGroupConflict(nextName, aliases, target.id)) return false
 
     const oldName = target.name
     const oldKey = groupKey(oldName)
     target.name = nextName
-    if (patch.aliases !== undefined) {
-      const normalized = normalizeAliases(patch.aliases, nextName)
-      target.aliases = normalized.length ? normalized : undefined
-    }
+    target.aliases = aliases.length ? aliases : undefined
     if (patch.description !== undefined) {
       target.description = normalizeDescription(patch.description)
     }
@@ -391,7 +393,7 @@ export function useNoteTopics(active: Ref<Note[]>, save: () => void, flush: () =
   function suggestedChange(
     note: Note,
     name: string,
-    meta: { source?: 'rule' | 'ai'; reason?: string } = {},
+    meta: { source?: 'rule' | 'ai'; reason?: string; defer?: boolean } = {},
   ): Partial<Note> {
     if (!editable(note) || isLockedGroup(note) || !validGroupName(name)) return {}
     const key = groupKey(name)
@@ -400,7 +402,8 @@ export function useNoteTopics(active: Ref<Note[]>, save: () => void, flush: () =
       || (note.smartGroup && groupKey(note.smartGroup) === key)
       || isGroupRejected(note, name)) return {}
     if (!existing && !settings.settings.autoDiscoverGroups) return {}
-    if (!note.groupId && !note.smartGroup && existing) {
+    // 同一批中其他笔记可能刚创建了此组，未勾选的建议仍须等待确认。
+    if (!meta.defer && !note.groupId && !note.smartGroup && existing) {
       return {
         groupId: existing.id,
         smartGroup: existing.name,
@@ -467,7 +470,7 @@ export function useNoteTopics(active: Ref<Note[]>, save: () => void, flush: () =
     for (const n of active.value) {
       if (n.isLocked) locked.push(n)
       else if (isLockedGroup(n)) manual.push(n)
-      else if (!editable(n) || !n.content.replace(/\u200b/g, '').trim() || !validLabelForReview(n.title)
+      else if (!editable(n) || !n.content.replace(/\u200b/g, '').trim() || !validLabel(n.title)
         || ['私密笔记', 'New Note', 'Untitled'].includes(n.title)) unavailable.push(n)
       else eligible.push(n)
     }
@@ -478,10 +481,6 @@ export function useNoteTopics(active: Ref<Note[]>, save: () => void, flush: () =
       pending: eligible.filter(n => Boolean(n.groupSuggestion?.name || n.suggestedGroup)),
     }
   })
-
-  function validLabelForReview(title: string) {
-    return Boolean(title?.trim()) && title.length <= 50
-  }
 
   const reviewNotes = computed(() => reviewBreakdown.value.eligible)
 
@@ -552,7 +551,9 @@ export function useNoteTopics(active: Ref<Note[]>, save: () => void, flush: () =
 
       for (const { note } of initial) {
         if (!note.groupId && !note.smartGroup) {
-          const hit = matchGroupLocally(note, groupList.value, { learnedPrefixes: learnedPrefixes.value })
+          const hit = matchGroupLocally(note, groupList.value, {
+            learnedPrefixes: learnedPrefixes.value, groupIndex: groupIndex.value,
+          })
           if (hit) {
             localItems.push({
               noteId: note.id,
@@ -597,7 +598,16 @@ export function useNoteTopics(active: Ref<Note[]>, save: () => void, flush: () =
           currentGroup: note.smartGroup,
         }
       })
-      const aiGroups = await discoverTopics(itemsForAi, profiles, settings.settings, controller.signal)
+      let aiGroups
+      try {
+        aiGroups = await discoverTopics(itemsForAi, profiles, settings.settings, controller.signal)
+      } catch (error) {
+        if (controller.signal.aborted) return
+        if (!valid()) throw new Error('笔记已变更，请重新分析。')
+        state.aiError = error instanceof Error ? error.message : '模型请求失败，请重试。'
+        state.analyzed = localItems.length
+        return
+      }
       if (!valid()) throw new Error('笔记已变更，请重新分析。')
 
       const byId = new Map(remaining.map(n => [n.id, n]))
@@ -647,6 +657,7 @@ export function useNoteTopics(active: Ref<Note[]>, save: () => void, flush: () =
       state.error = '笔记已变更，请重新分析。'
       return
     }
+    if (state.aiPending) request?.abort()
     const byId = new Map(active.value.map(n => [n.id, n]))
     state.applying = true
     try {
@@ -673,7 +684,7 @@ export function useNoteTopics(active: Ref<Note[]>, save: () => void, flush: () =
       }
       for (const ign of decision.ignored ?? []) {
         const note = byId.get(ign.noteId)
-        if (!note || !editable(note)) continue
+        if (!note || !editable(note) || isLockedGroup(note)) continue
         addRejected(note, ign.group)
         if ((note.groupSuggestion?.name && groupKey(note.groupSuggestion.name) === groupKey(ign.group))
           || (note.suggestedGroup && groupKey(note.suggestedGroup) === groupKey(ign.group))) {
@@ -683,7 +694,7 @@ export function useNoteTopics(active: Ref<Note[]>, save: () => void, flush: () =
       for (const def of decision.deferred ?? []) {
         const note = byId.get(def.noteId)
         if (!note || !editable(note) || isLockedGroup(note)) continue
-        Object.assign(note, suggestedChange(note, def.group, { source: 'ai', reason: def.reason }))
+        Object.assign(note, suggestedChange(note, def.group, { source: 'ai', reason: def.reason, defer: true }))
       }
       save()
       await flush()
@@ -731,6 +742,7 @@ export function useNoteTopics(active: Ref<Note[]>, save: () => void, flush: () =
     findGroupById,
     existingGroupRecord,
     existingGroup,
+    hasGroupConflict,
     loadSmartGroups,
     createSmartGroup,
     previewNewGroupMatches,

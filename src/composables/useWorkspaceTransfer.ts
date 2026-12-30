@@ -2,6 +2,7 @@ import { ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import type { DirectoryData, NoteMetadata } from '@/types/note'
 import type { ScanResult, TransferDirOption, TransferTarget } from '@/types/workspace'
+import { parseDirectoryData, parseNoteMetadata } from '@/composables/useFileSystem'
 import { directoryRelPath, fileNameForTitle } from '@/utils/notePath'
 import { useWorkspaceStore } from '@/stores/workspaceStore'
 import { useNoteStore, extractTitle } from '@/stores/noteStore'
@@ -93,23 +94,15 @@ export function useWorkspaceTransfer() {
   async function readMetaOf(workspaceId: string): Promise<NoteMetadata> {
     const target = ws.byId(workspaceId)
     const base = await ws.basePathOf('meta', target)
-    try {
-      const raw = await invoke<string>('read_metadata', { basePath: base })
-      return JSON.parse(raw)
-    } catch {
-      return { version: 2, notes: [] }
-    }
+    const raw = await invoke<string>('read_metadata', { basePath: base })
+    return parseNoteMetadata(raw)
   }
 
   async function readDirDataOf(workspaceId: string): Promise<DirectoryData> {
     const target = ws.byId(workspaceId)
     const base = await ws.basePathOf('meta', target)
-    try {
-      const raw = await invoke<string>('read_directories', { basePath: base })
-      return JSON.parse(raw)
-    } catch {
-      return { version: 1, directories: [] }
-    }
+    const raw = await invoke<string>('read_directories', { basePath: base })
+    return parseDirectoryData(raw)
   }
 
   async function writeMetaOf(workspaceId: string, data: NoteMetadata): Promise<void> {
@@ -133,6 +126,9 @@ export function useWorkspaceTransfer() {
 
     const srcBase = await ws.contentBasePath()
     const dstBase = await ws.basePathOf('content', targetWs)
+    // moveIt 会删除源文件，先确认目标的两份索引都能读。
+    const dirData = await readDirDataOf(target.workspaceId)
+    const meta = await readMetaOf(target.workspaceId)
     const srcDirRel = directoryRelPath(directoryStore.directories, note.directoryId) ?? ''
     const fileName = note.fileName ?? fileNameForTitle(note.title)
     const srcRel = srcDirRel ? `${srcDirRel}/${fileName}` : fileName
@@ -146,9 +142,7 @@ export function useWorkspaceTransfer() {
     })
 
     // 目标空间重建索引：目录链补全 + 笔记条目
-    const dirData = await readDirDataOf(target.workspaceId)
     const dirId = ensureDirChain(dirData, parentRelOf(newRel))
-    const meta = await readMetaOf(target.workspaceId)
     const now = Date.now()
     meta.version = meta.version ?? 2
     meta.notes.push({
@@ -221,6 +215,9 @@ export function useWorkspaceTransfer() {
 
     const srcBase = await ws.contentBasePath()
     const dstBase = await ws.basePathOf('content', targetWs)
+    // moveIt 会删除源文件，先确认目标的两份索引都能读。
+    const dirData = await readDirDataOf(target.workspaceId)
+    const meta = await readMetaOf(target.workspaceId)
 
     const newRootRel = await invoke<string>('copy_workspace_entry', {
       srcBase,
@@ -232,8 +229,6 @@ export function useWorkspaceTransfer() {
 
     // 磁盘上复制完的目录重新扫一遍，按真实结构重建目标空间的索引
     const scan = await invoke<ScanResult>('scan_workspace_dir', { path: joinPath(dstBase, newRootRel) })
-    const dirData = await readDirDataOf(target.workspaceId)
-    const meta = await readMetaOf(target.workspaceId)
     const now = Date.now()
     meta.version = meta.version ?? 2
 
@@ -288,6 +283,7 @@ export function useWorkspaceTransfer() {
     if (!request || request.entries.length === 0) return 0
 
     // 先把防抖里的改动落盘，否则搬过去的是旧文件
+    if (noteStore.loadError) throw noteStore.loadError
     await noteStore.flushPendingSave()
 
     let done = 0

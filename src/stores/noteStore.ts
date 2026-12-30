@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref, computed, watch } from 'vue'
 import type { Note, NoteMetadata, NoteFileEntry } from '@/types/note'
+import { normalizeLinkTitle, parseWikiLinks } from '@/composables/useNoteLinks'
 import { useFileSystem } from '@/composables/useFileSystem'
 import { useDirectoryStore } from '@/stores/directoryStore'
 import { useSettingStore } from '@/stores/settingStore'
@@ -128,12 +129,20 @@ export const useNoteStore = defineStore('note', () => {
 
   /** 记录一次保存失败并标记仍在重试队列中；成功落盘后由 runPendingSave 统一清除 */
   function recordSaveFailure(e: unknown): void {
-    saveError.value = errorMessage(e)
+    saveError.value = errorMessage(e) || '笔记保存失败，请检查磁盘或权限后重试。'
     saveRetryPending.value = true
+  }
+
+  function requireWritableIndex() {
+    if (loadError.value) throw loadError.value
+    if (!loadedWorkspaceId.value || loadedWorkspaceId.value !== useWorkspaceStore().currentId) {
+      throw new Error('当前空间的笔记索引尚未就绪，已暂停保存')
+    }
   }
 
   /** 把一条笔记的文件同步到磁盘：标题改名会顺手重命名文件 */
   async function syncNoteFileToDisk(note: Note): Promise<void> {
+    requireWritableIndex()
     // 读取失败的笔记正文不可信（可能是占位空串），绝不允许写盘覆盖原文件
     if (note.loadError) {
       throw new Error(`笔记读取失败，已暂停保存：${note.loadError}`)
@@ -159,7 +168,7 @@ export const useNoteStore = defineStore('note', () => {
   const isLoading = ref(false)
   // 连点切换空间时上一轮还没读完：等它结束再补读一轮，否则两次 reload 会互相吞掉
   let reloadPending = false
-  // 当前 notes 属于哪个工作空间（loadNotes 结束时写入）：切空间时用来判断数据是否已经换成新空间的
+  // 索引和笔记读完才设置，避免启动或切换期间拿旧数据写进新空间。
   const loadedWorkspaceId = ref<string>('')
   const loadError = ref<Error | null>(null)
   /** 最近一次保存失败的原因（null = 正常）；成功落盘后清空 */
@@ -291,6 +300,8 @@ export const useNoteStore = defineStore('note', () => {
   // Debounced save state
   let saveTimeout: number | null = null
   const pendingSaveNotes = new Set<string>()
+  // 只给已落盘、被其他笔记引用的首行标题保留别名，避免逐字输入产生历史记录。
+  let savedTitles = new Map<string, string>()
   let metadataSavePending = false
   // 当前这一轮正在写的东西：定时器里那一轮的 rejection 必须靠它把改动重新排队，
   // 因为队列在 await 之前就被摘空了，不重新排 = 这批改动彻底丢掉
@@ -323,6 +334,7 @@ export const useNoteStore = defineStore('note', () => {
    * Schedule a save to iCloud (debounced)
    */
   function scheduleSave(note?: Note) {
+    if (loadError.value) return
     if (note) {
       // 读取失败的笔记禁止自动保存正文，但 metadata（标题/颜色/置顶等）仍可落盘
       if (note.loadError) {
@@ -346,12 +358,20 @@ export const useNoteStore = defineStore('note', () => {
 
   /** 立刻把待保存内容落盘（切换工作空间前必须调用，否则会写进新空间的目录） */
   async function flushPendingSave(): Promise<void> {
+    await drainSaveQueue()
+    // 后台重试不能视为已保存，否则切换空间或恢复版本会丢弃仍待落盘的改动。
+    if (saveError.value) throw new Error(saveError.value)
+  }
+
+  async function drainSaveQueue(): Promise<void> {
     if (saveTimeout) {
       clearTimeout(saveTimeout)
       saveTimeout = null
     }
-    if (!saveRunning && pendingSaveNotes.size === 0 && !metadataSavePending) return
-    await runPendingSave()
+    while (saveRunning || pendingSaveNotes.size || metadataSavePending) {
+      await runPendingSave()
+      if (saveError.value) break
+    }
   }
 
   // 正在跑的那一轮落盘。同一时刻只允许一轮：两轮并行会把同一个 metadata.json 写花
@@ -499,25 +519,40 @@ export const useNoteStore = defineStore('note', () => {
       return true
     } catch (e) {
       console.error('Failed to migrate note layout:', e)
-      return false
+      throw e
     }
   }
 
   /**
    * Load all notes from iCloud
    */
-  async function loadNotes(): Promise<void> {
+  async function loadNotes(reset = false): Promise<void> {
     if (isLoading.value) {
       reloadPending = true
       return
     }
 
+    // 只有落盘成功才能清空内存，失败时保留编辑和重试队列。
+    if (saveRunning || pendingSaveNotes.size || metadataSavePending || saveError.value) {
+      requireWritableIndex()
+      await flushPendingSave()
+    }
+    if (reset) {
+      notes.value = []
+      currentNoteId.value = null
+      searchQuery.value = ''
+      filterDirectoryId.value = null
+      orphanFiles.value = []
+    }
+
     // 记下这批数据属于哪个空间（读的过程中用户可能又切走了，那时不能算成新空间的数据）
     const loadingWorkspaceId = useWorkspaceStore().currentId
     isLoading.value = true
-    loadError.value = null
+    loadedWorkspaceId.value = ''
 
     try {
+      const directoryError = fs.getDirectoriesIndexError()
+      if (directoryError) throw new Error(`directories.json: ${directoryError}`)
       const metadata = await fs.readMetadata()
 
       // 老布局（note_<id>.md + 以目录 id 命名的扁平文件夹）一次性迁移成真实名字
@@ -573,17 +608,14 @@ export const useNoteStore = defineStore('note', () => {
         })
       }
 
+      savedTitles = new Map(metadata.notes.map(note => [note.id, note.title]))
       notes.value = loadedNotes
       organization.loadSmartGroups(metadata.groups, metadata.smartGroups, useDirectoryStore().directories)
+      loadedWorkspaceId.value = loadingWorkspaceId
+      loadError.value = null
 
       // 迁移完成后把新的 metadata（含 fileName / 版本号）落盘
-      if (migrated) {
-        try {
-          await saveMetadataToCloud()
-        } catch (e) {
-          console.error('Failed to persist migrated metadata:', e)
-        }
-      }
+      if (migrated) await persistMetadataNow()
 
       // 恢复上次打开的笔记（确保在过滤后的列表中）
       const lastOpenedId =
@@ -596,20 +628,19 @@ export const useNoteStore = defineStore('note', () => {
         const favorite = smartView.value ? active.find(n => n.isPinned) : undefined
         currentNoteId.value = (favorite ?? active[0]).id
       } else {
-        createNoteAtHead()
+        await createNoteAtHead()
       }
     } catch (e) {
-      loadError.value = e as Error
+      loadedWorkspaceId.value = ''
+      loadError.value = e instanceof Error ? e : new Error(errorMessage(e))
       console.error('Failed to load notes from iCloud:', e)
-      // Create initial note on error
-      createNoteAtHead()
+      return
     } finally {
-      loadedWorkspaceId.value = loadingWorkspaceId
       isLoading.value = false
       // 读的过程中切过空间：把被吞掉的那次 reload 补上
       if (reloadPending) {
         reloadPending = false
-        if (loadedWorkspaceId.value !== useWorkspaceStore().currentId) await reload()
+        if (loadingWorkspaceId !== useWorkspaceStore().currentId) await reload()
       }
     }
 
@@ -624,6 +655,7 @@ export const useNoteStore = defineStore('note', () => {
    * 重试；所以失败就重新排队，交给 runPendingSave 的失败重试链。
    */
   async function persistMetadataNow(): Promise<void> {
+    if (loadError.value) return
     try {
       await saveMetadataToCloud()
     } catch (e) {
@@ -638,6 +670,7 @@ export const useNoteStore = defineStore('note', () => {
    * Save metadata to iCloud (internal function)
    */
   async function saveMetadataToCloud(): Promise<void> {
+    requireWritableIndex()
     const metadata: NoteMetadata = {
       version: METADATA_VERSION,
       groups: organization.groupList.value,
@@ -673,16 +706,26 @@ export const useNoteStore = defineStore('note', () => {
     }
 
     await fs.writeMetadata(metadata)
+    // 按实际落盘的标题记录改名，覆盖后台 AI 命名和写入失败后的重试。
+    const nextTitles = new Map<string, string>()
+    for (const note of metadata.notes) {
+      nextTitles.set(note.id, note.title)
+      const old = savedTitles.get(note.id)
+      if (old !== undefined && old !== note.title && (note.titleSource === 'ai' || note.titleSource === 'manual')) {
+        touchRecent(note.id)
+      }
+    }
+    savedTitles = nextTitles
   }
 
   /** 新建、切走和改名共用写入队列，避免在改名途中重新创建旧文件。 */
   async function saveNoteToCloud(note: Note): Promise<void> {
     scheduleSave(note)
-    await flushPendingSave()
+    await drainSaveQueue()
   }
 
   async function persistNoteNow(id: string): Promise<void> {
-    if (saveRunning || pendingSaveNotes.has(id)) await flushPendingSave()
+    if (saveRunning || pendingSaveNotes.has(id)) await drainSaveQueue()
   }
 
   /**
@@ -730,6 +773,7 @@ export const useNoteStore = defineStore('note', () => {
    * 设置目录过滤，切换后自动选中该目录下第一篇笔记
    */
   function setFilterDirectory(id: string | null) {
+    if (loadError.value || isLoading.value || loadedWorkspaceId.value !== useWorkspaceStore().currentId) return
     filterDirectoryId.value = id
     // 同步更新目录选中状态，触发 localStorage 持久化
     const directoryStore = useDirectoryStore()
@@ -749,6 +793,7 @@ export const useNoteStore = defineStore('note', () => {
 
   /** 当前目录过滤下的 directoryId，新建笔记时使用 */
   function currentDirectoryId(): string | undefined {
+    requireWritableIndex()
     // 智能视图没有隐含的物理目录。新建后导航范围也回到根目录。
     if (smartView.value) filterDirectoryId.value = null
     return filterDirectoryId.value ?? undefined
@@ -961,7 +1006,19 @@ export const useNoteStore = defineStore('note', () => {
         note.ignoredGroup = undefined
         note.groupSuggestion = undefined
         note.suggestedGroup = undefined
-        if (note.titleSource === 'firstLine') note.title = extractTitle(note.content)
+        if (note.titleSource === 'firstLine') {
+          const title = extractTitle(note.content)
+          if (title !== note.title && note.title === savedTitles.get(note.id) && !isSensitive(note.title)) {
+            const oldKey = normalizeLinkTitle(note.title)
+            if (oldKey !== normalizeLinkTitle(title) && notes.value.some(other =>
+              other.id !== note.id && !other.trashedAt
+              && parseWikiLinks(other.content).some(link => normalizeLinkTitle(link.title) === oldKey))) {
+              note.aliases = [...new Set([...(note.aliases ?? []), note.title])]
+            }
+          }
+          note.title = title
+        }
+        touchRecent(note.id)
         organization.draftChanged(note)
       }
       scheduleSave(note)
@@ -1123,9 +1180,13 @@ export const useNoteStore = defineStore('note', () => {
   const orphanScanning = ref(false)
 
   async function scanOrphanFiles(notify = false): Promise<void> {
+    const workspaceId = loadedWorkspaceId.value
+    const current = () => workspaceId && workspaceId === loadedWorkspaceId.value && workspaceId === useWorkspaceStore().currentId
+    if (!current()) return
     orphanScanning.value = true
     try {
       const files = await fs.listNoteFiles()
+      if (!current()) return
 
       // metadata 里登记的「目录 + 文件名」就是正本，其余都是残留
       const known = new Set(notes.value.map(n => `${dirRelPath(n.directoryId) ?? ''}/${noteFile(n)}`))
@@ -1136,9 +1197,11 @@ export const useNoteStore = defineStore('note', () => {
       // 空文件（切换边界时自动建出来的空笔记）不算残留：顺手清掉，不显示在列表里
       const leftovers: NoteFileEntry[] = []
       for (const file of candidates) {
+        if (!current()) return
         if (file.size <= 16) {
           try {
             const content = await fs.readNote(file.fileName, file.dir ?? undefined)
+            if (!current()) return
             if (!content || content.replace(/\u200b/g, '').trim() === '') {
               await fs.trashFile(file.path)
               continue
@@ -1473,8 +1536,11 @@ export const useNoteStore = defineStore('note', () => {
       showHint('请使用非空且不含敏感信息的名称。')
       return false
     }
-    await flushPendingSave()
-    if (saveRunning || saveError.value || !valid() || !activeNotes.value.includes(note)
+    // 两个请求可能同时通过第一次等待。后到者要等前一次改名写完，再验证自己的快照。
+    do {
+      await drainSaveQueue()
+    } while (saveRunning)
+    if (loadError.value || isLoading.value || saveError.value || !valid() || !activeNotes.value.includes(note)
       || note.isLocked || note.loadError || !note.fileName || useWorkspaceStore().switching) return false
     const from = note.fileName
     const desired = trimmed ? uniqueFileName(note.directoryId, fileNameForTitle(trimmed), note.id) : from
@@ -1526,11 +1592,8 @@ export const useNoteStore = defineStore('note', () => {
     }
   }
 
-  const usage = useNoteUsage(activeNotes, currentNoteId)
-  const organization = useNoteOrganization(activeNotes, currentNoteId, async () => {
-    await flushPendingSave()
-    if (saveError.value) throw new Error('请先解决保存错误，再整理笔记。')
-  }, renameNoteFile, showHint, () => scheduleSave())
+  const { touchRecent, ...usage } = useNoteUsage(activeNotes, currentNoteId, isLoading)
+  const organization = useNoteOrganization(activeNotes, currentNoteId, flushPendingSave, renameNoteFile, showHint, () => scheduleSave())
 
   /**
    * Move a note to a directory (also moves the file on filesystem)
@@ -1572,7 +1635,7 @@ export const useNoteStore = defineStore('note', () => {
    */
   async function initialize(): Promise<void> {
     await loadNotes()
-    await purgeEmptyTrash()
+    if (!loadError.value) await purgeEmptyTrash()
   }
 
   /**
@@ -1580,6 +1643,7 @@ export const useNoteStore = defineStore('note', () => {
    * 只认同步报告点名的那些文件，不顺手把整盘残留都塞进笔记列表。
    */
   async function adoptSyncedFiles(rels: string[]): Promise<number> {
+    if (loadError.value || isLoading.value) return 0
     const normRel = (dir: string | undefined | null, fileName: string) => {
       const cleanDir = (dir ?? '').replace(/^\/+|\/+$/g, '')
       return cleanDir ? `${cleanDir}/${fileName}` : fileName
@@ -1619,21 +1683,7 @@ export const useNoteStore = defineStore('note', () => {
    * 切换工作空间后重新加载：先落盘 + 清空当前状态，再读新空间的索引与笔记
    */
   async function reload(): Promise<void> {
-    if (saveTimeout) {
-      clearTimeout(saveTimeout)
-      saveTimeout = null
-    }
-    pendingSaveNotes.clear()
-    metadataSavePending = false
-    notes.value = []
-    currentNoteId.value = null
-    searchQuery.value = ''
-    filterDirectoryId.value = null
-    loadError.value = null
-    saveError.value = null
-    saveRetryPending.value = false
-    orphanFiles.value = []
-    await loadNotes()
+    await loadNotes(true)
   }
 
   /**

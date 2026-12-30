@@ -101,6 +101,7 @@ async function closeWindow() {
       await noteStore.flushPendingSave()
     } catch (e) {
       console.error('flushPendingSave before quit failed:', e)
+      return
     }
     const { invoke } = await import('@tauri-apps/api/core')
     await invoke('exit_app')
@@ -293,7 +294,7 @@ onUnmounted(() => {
     <div class="title-bar-spacer"></div>
 
     <!-- Right Actions -->
-    <div class="right-actions">
+    <div v-if="!noteStore.loadError" class="right-actions">
       <button
         class="action-btn"
         @click.stop="emit('openSearch')"

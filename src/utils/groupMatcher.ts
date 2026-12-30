@@ -1,5 +1,7 @@
 import type { Note, SmartGroup } from '../types/note.ts'
-import { groupKey, isSensitive, validGroupName, validLabel } from './smartOrganize.ts'
+import { groupKey, indexGroups, normalizeDescription, validGroupName, validLabel } from './smartOrganize.ts'
+
+export { buildSafeExcerpt, normalizeDescription } from './smartOrganize.ts'
 
 export interface GroupProfile {
   id: string
@@ -23,30 +25,35 @@ const GENERIC_PREFIXES = new Set([
 ])
 
 /**
- * 自动从各分组已有笔记中学习“独占前缀”：
- * 仅当某个显式分隔符前缀（如「Linux｜」「Nginx｜」「VMware｜」）只出现在唯一分组且不是泛词时生效；
- * 一旦跨组或被移走，立即自动失效交回 AI，避免学歪。
+ * 前缀必须只出现在一个组。手动指定一次即可学习，其他来源至少需要两个不同标题，
+ * 避免把一次模型误判或重复笔记当成用户习惯。
  */
 export function buildLearnedPrefixes(groups: SmartGroup[], notes: Note[]): Map<string, SmartGroup> {
   const byId = new Map(groups.map(g => [g.id, g]))
-  const prefixOwners = new Map<string, Set<string>>()
+  const evidence = new Map<string, { group: SmartGroup; firstTitle: string; confirmed: boolean } | null>()
   for (const note of notes) {
-    if (note.trashedAt || note.loadError || !note.groupId) continue
-    if (!byId.has(note.groupId)) continue
+    if (note.isLocked || note.trashedAt || note.loadError || !note.groupId) continue
+    const group = byId.get(note.groupId)
+    if (!group) continue
     const sep = note.title?.trim().match(/^([^｜|:：]{1,24})\s*[｜|:：]/)
     if (!sep) continue
     const key = groupKey(sep[1])
     if (key.length < 2 || GENERIC_PREFIXES.has(key)) continue
-    const owners = prefixOwners.get(key) ?? new Set<string>()
-    owners.add(note.groupId)
-    prefixOwners.set(key, owners)
+    const previous = evidence.get(key)
+    if (previous === null) continue
+    if (previous && previous.group.id !== group.id) {
+      evidence.set(key, null)
+      continue
+    }
+    const manual = note.groupSource === 'manual'
+      || (!note.groupSource && (note.groupLock === 'manual' || note.groupManual === true))
+    const title = groupKey(note.title)
+    if (!previous) evidence.set(key, { group, firstTitle: title, confirmed: manual })
+    else if (manual || previous.firstTitle !== title) previous.confirmed = true
   }
   const learned = new Map<string, SmartGroup>()
-  for (const [key, owners] of prefixOwners) {
-    if (owners.size !== 1) continue
-    const [gid] = owners
-    const group = byId.get(gid)
-    if (group) learned.set(key, group)
+  for (const [key, item] of evidence) {
+    if (item?.confirmed) learned.set(key, item.group)
   }
   return learned
 }
@@ -70,13 +77,6 @@ export function normalizeAliases(values: unknown, excludeName?: string): string[
   return out
 }
 
-export function normalizeDescription(value: unknown): string | undefined {
-  if (typeof value !== 'string') return undefined
-  const text = value.trim()
-  if (!text || text.length > 80 || !validLabel(text.slice(0, 50))) return undefined
-  return text
-}
-
 /** 获取笔记已拒绝的分组 key 集合（同时兼容旧版单值 ignoredGroup） */
 export function rejectedGroupKeys(note: Pick<Note, 'rejectedGroups' | 'ignoredGroup'>): Set<string> {
   const keys = new Set<string>()
@@ -97,10 +97,7 @@ export function isGroupRejected(note: Pick<Note, 'rejectedGroups' | 'ignoredGrou
 /** 按名称或别名精确查找已有分组 */
 export function findGroupByNameOrAlias(groups: SmartGroup[], raw: string): SmartGroup | undefined {
   const key = groupKey(raw)
-  if (!key) return undefined
-  const exact = groups.find(g => groupKey(g.name) === key)
-  if (exact) return exact
-  return groups.find(g => g.aliases?.some(alias => groupKey(alias) === key))
+  return key ? indexGroups(groups).get(key) ?? undefined : undefined
 }
 
 /**
@@ -111,7 +108,7 @@ export function findGroupByNameOrAlias(groups: SmartGroup[], raw: string): Smart
 export function buildGroupProfiles(groups: SmartGroup[], notes: Note[]): GroupProfile[] {
   const byGroupId = new Map<string, Note[]>()
   for (const note of notes) {
-    if (note.trashedAt || note.loadError) continue
+    if (note.isLocked || note.trashedAt || note.loadError) continue
     const gid = note.groupId
     if (!gid) continue
     const list = byGroupId.get(gid) ?? []
@@ -182,45 +179,12 @@ export function extractTitlePrefix(title: string): string {
   return ''
 }
 
-/**
- * 为既无标签又无要点的待整理纯新草稿提取脱敏摘要（最多 120 字）：
- * 逐行跳过含密钥、凭据、IP、网址、本机绝对路径或超长令牌的行，确保零敏感泄露。
- */
-export function buildSafeExcerpt(content: string, maxLength = 120): string | undefined {
-  if (!content) return undefined
-  const safeLines: string[] = []
-  for (const rawLine of content.split('\n')) {
-    const line = rawLine
-      .replace(/^\s*(?:```|~~~).*$/, '')
-      .replace(/[\u200b-\u200d\ufeff]/g, '')
-      .trim()
-    if (!line) continue
-    if (isSensitive(line)) continue
-    if (/https?:\/\/|\b(?:\d{1,3}\.){3}\d{1,3}\b|(?:^|\s)\/(?:Users|home|etc|var|opt|root|tmp|private)\b|[A-Za-z]:\\|[\w+=-]{30,}/i.test(line)) {
-      continue
-    }
-    const clean = line
-      .replace(/^\s*#{1,6}\s+/, '')
-      .replace(/^\s*(?:[-*+]|\d+[.)])\s+/, '')
-      .replace(/[*_`~]/g, '')
-      .trim()
-    if (!clean) continue
-    safeLines.push(clean)
-    if (safeLines.join(' ').length >= maxLength) break
-  }
-  const merged = safeLines.join(' ').replace(/\s+/g, ' ').trim()
-  if (!merged) return undefined
-  const clipped = Array.from(merged).slice(0, maxLength).join('').trim()
-  if (!clipped || isSensitive(clipped)) return undefined
-  return clipped
-}
-
 /** 收集近期活跃的安全笔记标题，供单篇 AI 命名时对齐同系列前缀 */
 export function collectRecentTitles(notes: Note[], excludeId?: string, limit = 12): string[] {
   const out: string[] = []
   const seen = new Set<string>()
   const ordered = notes
-    .filter(n => !n.trashedAt && !n.loadError && n.id !== excludeId)
+    .filter(n => !n.isLocked && !n.trashedAt && !n.loadError && n.id !== excludeId)
     .slice()
     .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
   for (const note of ordered) {
@@ -264,12 +228,17 @@ function extractAtomicTokens(note: Pick<Note, 'title' | 'tags'>): string[] {
  * 本地确定性分组匹配器（0ms、零 Token、零漂移，宁缺毋滥）：
  * 1. 标题明确前缀（如 "Git｜..."、"RHG前台..."）唯一精确匹配已有分组名/别名；
  * 2. 笔记已有未过期建议，且建议目标此刻已存在（解决建组后旧建议无法转正的问题）；
- * 3. 核心标签/独立词元精确匹配，且严格仅命中唯一一个分组（多组冲突一律交由 AI 裁决）。
+ * 3. 学到的前缀、核心标签与独立词元只能指向一个组，冲突时交由 AI 裁决。
  */
 export function matchGroupLocally(
   note: Pick<Note, 'title' | 'content' | 'tags' | 'groupId' | 'smartGroup' | 'groupLock' | 'groupManual' | 'groupSuggestion' | 'suggestedGroup' | 'rejectedGroups' | 'ignoredGroup' | 'isLocked' | 'loadError'>,
   groups: SmartGroup[],
-  options: { ignoreLock?: boolean; ignoreCurrentGroup?: boolean; learnedPrefixes?: Map<string, SmartGroup> } = {},
+  options: {
+    ignoreLock?: boolean
+    ignoreCurrentGroup?: boolean
+    learnedPrefixes?: Map<string, SmartGroup>
+    groupIndex?: ReadonlyMap<string, SmartGroup | null>
+  } = {},
 ): LocalGroupMatch | null {
   if (!groups.length || note.isLocked || note.loadError) return null
   if (!note.content?.replace(/\u200b/g, '').trim()) return null
@@ -286,9 +255,11 @@ export function matchGroupLocally(
   }
 
   // 规则 1：标题明确前缀精确匹配
+  const keyToGroup = options.groupIndex ?? indexGroups(groups)
   const prefix = extractTitlePrefix(title)
   if (prefix) {
-    const matched = findGroupByNameOrAlias(groups, prefix)
+    const matched = keyToGroup.get(groupKey(prefix))
+    if (matched === null) return null
     if (usable(matched)) {
       return {
         group: matched,
@@ -302,7 +273,8 @@ export function matchGroupLocally(
   // 规则 2：已有待确认建议转正（当建议的分组已经存在时直接命中）
   const pendingName = note.groupSuggestion?.name ?? note.suggestedGroup
   if (pendingName) {
-    const matched = findGroupByNameOrAlias(groups, pendingName)
+    const matched = keyToGroup.get(groupKey(pendingName))
+    if (matched === null) return null
     if (usable(matched)) {
       return {
         group: matched,
@@ -313,35 +285,15 @@ export function matchGroupLocally(
     }
   }
 
-  // 规则 2.5：自动学习到的分组独占前缀（如某组已有 Linux｜、Nginx｜ 且未跨组出现）
-  if (prefix && options.learnedPrefixes?.size) {
-    const learned = options.learnedPrefixes.get(groupKey(prefix))
-    if (usable(learned)) {
-      return {
-        group: learned,
-        source: 'rule',
-        via: 'learned-prefix',
-        reason: `前缀「${prefix}」与「${learned.name}」已有笔记一致`,
-      }
-    }
-  }
-
-  // 规则 3：窄触发（标题词元 + 首个核心标签）+ 宽冲突否决（其余标签若同时命中其他分组则交 AI 裁决）
+  // 规则 3：学习结果与标题词元、标签一起裁决，避免覆盖显式冲突。
   const tokens = extractAtomicTokens(note)
-  if (!tokens.length) return null
-  const keyToGroup = new Map<string, SmartGroup>()
-  for (const group of groups) {
-    if (!validGroupName(group.name)) continue
-    const gk = groupKey(group.name)
-    if (gk.length >= 2) keyToGroup.set(gk, group)
-    for (const alias of group.aliases ?? []) {
-      const ak = groupKey(alias)
-      if (ak.length >= 2 && !keyToGroup.has(ak)) keyToGroup.set(ak, group)
-    }
-  }
   const candidates = new Map<string, SmartGroup>()
+  const learned = prefix ? options.learnedPrefixes?.get(groupKey(prefix)) : undefined
+  if (usable(learned)) candidates.set(learned.id, learned)
   for (const token of tokens) {
+    if (token.length < 2) continue
     const hit = keyToGroup.get(token)
+    if (hit === null) return null
     if (hit) candidates.set(hit.id, hit)
   }
   if (candidates.size === 1) {
@@ -349,15 +301,19 @@ export function matchGroupLocally(
     // 宽冲突否决：若其余标签也精确命中了其他已有分组，视为跨主题歧义，交由 AI 裁决
     for (const rawTag of (note.tags ?? []).slice(1)) {
       if (typeof rawTag !== 'string') continue
-      const conflict = keyToGroup.get(groupKey(rawTag))
-      if (conflict && conflict.id !== only.id) return null
+      const key = groupKey(rawTag)
+      if (key.length < 2) continue
+      const conflict = keyToGroup.get(key)
+      if (conflict === null || (conflict && conflict.id !== only.id)) return null
     }
     if (usable(only)) {
       return {
         group: only,
         source: 'rule',
-        via: 'token',
-        reason: `关键词唯一匹配已有分组「${only.name}」`,
+        via: only.id === learned?.id ? 'learned-prefix' : 'token',
+        reason: only.id === learned?.id
+          ? `前缀「${prefix}」与「${only.name}」已有笔记一致`
+          : `关键词唯一匹配已有分组「${only.name}」`,
       }
     }
   }
@@ -380,6 +336,7 @@ export function previewMatchesForNewGroup(
     updatedAt: 0,
   }
   const allGroups = [...existingGroups, draft]
+  const groupIndex = indexGroups(allGroups)
   const matched: Note[] = []
   for (const note of inboxNotes) {
     if (note.groupId || note.groupLock || note.groupManual) continue
@@ -387,6 +344,7 @@ export function previewMatchesForNewGroup(
     const hit = matchGroupLocally(
       { ...note, rejectedGroups: (note.rejectedGroups ?? []).filter(g => groupKey(g) !== groupKey(draft.name)), ignoredGroup: note.ignoredGroup && groupKey(note.ignoredGroup) === groupKey(draft.name) ? undefined : note.ignoredGroup },
       allGroups,
+      { groupIndex },
     )
     if (hit?.group.id === draft.id) matched.push(note)
   }
