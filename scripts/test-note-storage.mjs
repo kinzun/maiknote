@@ -16,6 +16,7 @@ const missing = '{"version":1,"notes":[]}' // Rust read_metadata 仅在文件不
 let index = missing
 let targetIndex = missing
 let directories = '{"version":1,"directories":[]}'
+let diskEntries = []
 let failedWrite
 const originalError = console.error
 const errors = []
@@ -31,7 +32,9 @@ mockIPC(async (cmd, args) => {
       if (index instanceof Error) throw index
       return index
     case 'read_directories': return directories
-    case 'list_note_files': return []
+    case 'list_note_files':
+      if (diskEntries instanceof Error) throw diskEntries
+      return diskEntries
     case 'read_note': return files.get(args.fileName)
     case 'plugin:window|is_visible': return false
     case 'secret_get': return ''
@@ -92,6 +95,20 @@ try {
   assert(store.loadError)
   assert.deepEqual(writes, [])
   directories = '{"version":1,"directories":[]}'
+  diskEntries = new Error('模拟磁盘扫描失败')
+  await switches.reloadWorkspaceData()
+  assert(store.loadError)
+  assert(!writes.some(([cmd]) => cmd === 'write_metadata' || cmd === 'write_note'))
+  diskEntries = [{ path: '记录.md', fileName: '记录.md', size: 9, modified: 10 }]
+  files.set('记录.md', '保留原文')
+  await switches.reloadWorkspaceData()
+  assert.equal(store.loadError, null)
+  assert.deepEqual(JSON.parse(index).notes.map(n => n.fileName), ['记录.md'])
+  assert.equal(store.currentNote.content, '保留原文')
+  assert(!writes.some(([cmd]) => cmd === 'write_note'))
+  diskEntries = []
+  index = missing
+  files.clear()
   await switches.reloadWorkspaceData()
   assert.equal(store.loadError, null)
   assert.equal(JSON.parse(index).notes.length, 1)

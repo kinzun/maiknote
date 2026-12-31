@@ -608,14 +608,21 @@ export const useNoteStore = defineStore('note', () => {
         })
       }
 
+      // 先恢复已有文件，再初始化分组和写入索引。枚举或读取失败时整次加载停写。
+      if (loadedNotes.length === 0) {
+        const files = await fs.listNoteFiles()
+        for (const entry of files) {
+          if (entry.size > 0) loadedNotes.push(await buildNoteFromFileEntry(entry))
+        }
+      }
+
       savedTitles = new Map(metadata.notes.map(note => [note.id, note.title]))
       notes.value = loadedNotes
       organization.loadSmartGroups(metadata.groups, metadata.smartGroups, useDirectoryStore().directories)
       loadedWorkspaceId.value = loadingWorkspaceId
       loadError.value = null
 
-      // 迁移完成后把新的 metadata（含 fileName / 版本号）落盘
-      if (migrated) await persistMetadataNow()
+      if (loadedNotes.length && (migrated || !metadata.notes.length)) await persistMetadataNow()
 
       // 恢复上次打开的笔记（确保在过滤后的列表中）
       const lastOpenedId =
@@ -1307,6 +1314,39 @@ export const useNoteStore = defineStore('note', () => {
     }
   }
 
+  /** 一键把所有磁盘残留文件恢复回各自目录的笔记列表 */
+  async function restoreAllOrphanFiles(): Promise<void> {
+    const list = [...orphanFiles.value]
+    if (!list.length) return
+    let done = 0
+    let failed = 0
+    let lastRestoredId: string | null = null
+    for (const entry of list) {
+      try {
+        const restored = await buildNoteFromFileEntry(entry)
+        const dup = notes.value.findIndex(n => n.id === restored.id)
+        if (dup !== -1) notes.value.splice(dup, 1)
+        notes.value.unshift(restored)
+        orphanFiles.value = orphanFiles.value.filter(f => f.path !== entry.path)
+        lastRestoredId = restored.id
+        done++
+      } catch (e) {
+        console.error('Failed to restore orphan file:', e)
+        failed++
+      }
+    }
+    if (done > 0) {
+      await persistMetadataNow()
+      if (lastRestoredId) currentNoteId.value = lastRestoredId
+      if (saveError.value) return
+    }
+    if (failed > 0) {
+      showHint(i18n.global.t('trash.emptyFailed', { count: failed }))
+    } else if (done > 0) {
+      showHint(i18n.global.t('trash.orphanRestoreAllDone', { count: done }))
+    }
+  }
+
   function togglePin(id: string) {
     const note = notes.value.find(n => n.id === id)
     if (note) {
@@ -1753,6 +1793,7 @@ export const useNoteStore = defineStore('note', () => {
     trashOrphanFile,
     trashAllOrphanFiles,
     restoreOrphanFile,
+    restoreAllOrphanFiles,
     togglePin,
     toggleLock,
     reorderNotes,
