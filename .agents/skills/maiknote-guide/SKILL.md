@@ -1,14 +1,14 @@
 ---
 name: maiknote-guide
 description: >-
-  读取、搜索和整理用户在 MaikNote 中的本地笔记。笔记分布在多个"工作空间"里
-  （iCloud 默认空间 + 用户自选的任意文件夹）。当用户提到"我的笔记"、"查一下笔记"、
+  读取、搜索和整理用户在 MaikNote Lab 中的本地笔记。笔记分布在多个"工作空间"里
+  （本地默认空间 + 用户自选的任意文件夹）。当用户提到"我的笔记"、"查一下笔记"、
   "笔记里有没有"、想根据笔记内容回答问题、总结笔记、新建笔记或整理笔记时使用。
 ---
 
 # MaikNote 笔记
 
-笔记不再只有一处：一个是 **iCloud 默认空间**，其余是用户自己挑的文件夹（工作空间）。
+MaikNote Lab 使用本地默认空间和用户自选的文件夹。除非用户明确指定原版，日常操作只使用 Lab 工作空间。
 空间可以随时新增、删除、重命名，**所以每次动手前先列一次清单，不要硬编码路径、不要凭记忆**。
 
 ## 第一步：列出当前所有工作空间
@@ -16,23 +16,26 @@ description: >-
 ```bash
 python3 - <<'PY'
 import json, os
-cfg    = os.path.expanduser("~/Library/Application Support/com.april.maiknote/workspaces.json")
-icloud = os.path.expanduser("~/Library/Mobile Documents/com~apple~CloudDocs/MaikNote")
-meta   = os.path.expanduser("~/Library/Application Support/com.april.maiknote/workspace-meta")
-rows = [("默认空间", "icloud", icloud, icloud)]
+base = os.path.expanduser("~/Library/Application Support/com.kinzun.maiknote.lab")
+cfg = os.path.join(base, "workspaces.json")
+local = os.path.join(base, "Notes")
+meta = os.path.join(base, "workspace-meta")
+rows = [("本地副本", "icloud", local, local)]
 if os.path.exists(cfg):
     for w in json.load(open(cfg)).get("workspaces", []):
+        if w.get("kind") != "custom" or not w.get("path"):
+            continue
         rows.append((w["name"], w["id"], w["path"], os.path.join(meta, w["id"])))
 for name, wid, root, idx in rows:
     print("\t".join([name, wid, root, idx, "OK" if os.path.isdir(root) else "MISSING"]))
 PY
 ```
 
-输出四列（制表符分隔）：`名称  id  内容根  索引目录`，末列是状态。
+输出五列（制表符分隔），依次为名称、ID、内容根、索引目录和状态。
 
 - **内容根**：`.md` 笔记真实所在目录。读文件、grep、列目录都在这里。
 - **索引目录**：`metadata.json` 和 `directories.json` 所在目录。
-  - 默认空间：两者相同，都在 iCloud 里（`<内容根>/metadata.json`）
+  - 默认空间的标识沿用 `icloud`，正文和索引均在本机的 `Notes` 目录。
   - 自定义空间：索引在 App 配置目录 `workspace-meta/<id>/`，**不和用户的笔记文件混在一起**
 - 状态 `MISSING`：目录当前不存在（外接盘未挂载 / 同步没下来）。跳过它，并如实告知用户。
 
@@ -115,7 +118,7 @@ PY
   2. 同目录重名时加序号：`标题 2.md`
   3. 写 `.md` 文件到内容根下
   4. 在该空间 `metadata.json` 的 `notes` 里加条目
-- 改 `.md` 后同步更新该空间 `metadata.json`（至少 `updatedAt`、`title`）；标题 = 正文第一个非空行纯文本（去 Markdown，最长 50 字）
+- 改 `.md` 后同步更新该空间 `metadata.json` 的 `updatedAt`，保留分组、别名和手动或 AI 设置的标题。仅当 `titleSource` 是 `firstLine` 时标题跟随首行。
 - 删除笔记：优先移入回收站（`trashedAt` 置时间戳），不要直接 `rm`
 - 跨空间复制/移动笔记或文件夹：**让用户在 App 里操作**（右键 → 复制到/移动到工作空间），界面会同时维护两边的索引和目录树。手动 `cp` 只适合用户明确要求、且接受索引不同步的场景
 - 不要动 `assistants.json`、`images/`、`.md` 以外的文件；自定义空间里的非笔记文件一律不碰

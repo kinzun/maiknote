@@ -69,7 +69,7 @@ fn create(app: &AppHandle, lang: Lang) -> tauri::Result<tauri::tray::TrayIcon<ta
     TrayIconBuilder::with_id(TRAY_ID)
         .icon(Image::from_bytes(TRAY_ICON)?)
         .icon_as_template(true)
-        .tooltip("MaikNote Lab · ⌥⌘M")
+        .tooltip("MaikNote Lab")
         .menu(&menu)
         // 左键留给「切换窗口」，右键才出菜单（和系统里其它常驻应用一致）
         .show_menu_on_left_click(false)

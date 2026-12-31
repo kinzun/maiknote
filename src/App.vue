@@ -103,7 +103,7 @@ function closeGuide() {
   const wasFirstRun = !settingStore.settings.guideSeen
   showGuide.value = false
   settingStore.updateSettings('guideSeen', true)
-  // 教程里写了「⌥⌘M 唤出 / 收起」，光说不练等于没说：
+  // 教程里写了「⌥⌘A 唤出 / 收起」，光说不练等于没说：
   // 第一次看完，必须真的按一次再按回来，才算走完引导。
   if (wasFirstRun && !settingStore.settings.shortcutTutorialSeen) {
     if (settingStore.settings.globalHotkey.trim()) {
@@ -166,7 +166,7 @@ onMounted(async () => {
   window.addEventListener('marknote:open-guide', openGuide)
   try {
     unlistenTrayGuide = await listen('marknote:open-guide', () => openGuide())
-    // ⌥⌘M 由后端全局快捷键处理，这里靠它回报的状态推进练习进度
+    // ⌥⌘A 由后端全局快捷键处理，这里靠它回报的状态推进练习进度
     // 上次演练没走完（比如没按就退出了）：这次启动接着练，别让它能被绕过
     if (
       settingStore.settings.privacyAcknowledged
@@ -470,7 +470,7 @@ onUnmounted(() => {
     <!-- 内置使用教程：第一次启动自动弹一次，关掉后不再自动出现 -->
     <GuidePanel v-if="showGuide" :first-run="isFirstRun" @close="closeGuide" />
 
-    <!-- 首次引导的最后一环：亲手按一次 ⌥⌘M -->
+    <!-- 首次引导的最后一环：亲手按一次 ⌥⌘A -->
     <ShortcutCoach
       v-if="showShortcutCoach && !showGuide"
       :phase="coachPhase"

@@ -1,6 +1,6 @@
 # MaikNote Lab 使用说明
 
-这是基于 MaikNote 0.15.8 的 Apple Silicon 本地测试版。双击 **MaikNote Lab.app** 打开，默认用 **⌥⌘M** 唤出或收起。应用常驻菜单栏，可从菜单栏退出。
+这是基于 MaikNote 0.15.9 的 Apple Silicon 独立版本。双击 **MaikNote Lab.app** 打开，默认用 **⌥⌘A** 唤出或收起。已有自定义组合以「设置 → 快捷键」为准。应用常驻菜单栏，可从菜单栏退出。
 
 ## 打开后先试这几步
 
@@ -71,5 +71,7 @@ npm run tauri build -- --bundles app
 codesign --force --sign - "src-tauri/target/release/bundle/macos/MaikNote Lab.app"
 codesign --verify --deep --strict "src-tauri/target/release/bundle/macos/MaikNote Lab.app"
 ```
+
+Lab 通过合并上游源码获取修复，不安装官方更新包。合并后请保留独立的应用标识、数据目录和钥匙串配置，并运行上述测试。
 
 Lab 版使用本地临时签名，没有 Apple 公证。完整配置与测试副本留在本机，重新编译不会把这些数据打进应用包。

@@ -59,9 +59,22 @@ mockIPC(async (cmd, args) => {
 })
 
 try {
+  const { useSettingStore } = await server.ssrLoadModule('/src/stores/settingStore.ts')
+  const defaults = useSettingStore(createPinia()).settings
+  assert.equal(defaults.shortcuts.showMain, 'Option+Cmd+A')
+  assert.equal(defaults.shortcuts.centerWindow, 'Shift+Option+Cmd+A')
+  assert.equal(defaults.shortcuts.pin, 'Shift+Cmd+P')
+  assert.equal(defaults.pinShortcutScope, 'global')
+  const shortcuts = { ...defaults.shortcuts, showMain: 'Option+Cmd+M', centerWindow: '', pin: 'Ctrl+Cmd+P' }
+  local.set('maiknote-settings', JSON.stringify({ shortcuts, pinShortcutScope: 'app' }))
+  const restored = useSettingStore(createPinia()).settings
+  assert.deepEqual(restored.shortcuts, shortcuts)
+  assert.equal(restored.pinShortcutScope, 'app')
+  local.delete('maiknote-settings')
+  console.log('快捷键测试通过，覆盖默认值、旧键位、自定义组合、禁用项和置顶范围')
+
   setActivePinia(createPinia())
   const { useNoteStore } = await server.ssrLoadModule('/src/stores/noteStore.ts')
-  const { useSettingStore } = await server.ssrLoadModule('/src/stores/settingStore.ts')
   const { findNoteByTitle, buildBacklinkIndex } = await server.ssrLoadModule('/src/composables/useNoteLinks.ts')
   const store = useNoteStore()
   const { settings } = useSettingStore()

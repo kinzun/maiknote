@@ -52,7 +52,7 @@ export type PinOffBehavior = 'show' | 'hide'
 
 /** 快捷键默认值（空字符串表示不设置该快捷键） */
 export const DEFAULT_SHORTCUTS: ShortcutSettings = {
-  showMain: 'Option+Cmd+M',
+  showMain: 'Option+Cmd+A',
   prevNote: 'Cmd+[',
   nextNote: 'Cmd+]',
   prevDirectory: 'Option+Cmd+[',
@@ -66,7 +66,7 @@ export const DEFAULT_SHORTCUTS: ShortcutSettings = {
   lock: 'Cmd+L',
   saveSync: 'Cmd+S',
   toggleSource: 'Cmd+/',
-  centerWindow: 'Shift+Option+Cmd+M',
+  centerWindow: 'Shift+Option+Cmd+A',
   toggleSidebar: 'Cmd+\\',
   edgePanel: '',
 }
@@ -296,7 +296,7 @@ export const useSettingStore = defineStore('setting', () => {
       dark: { codeBg: 'rgba(30, 33, 40, 0.8)', codeBorder: 'rgba(55, 60, 70, 0.5)', codeText: '#c9d1d9', inlineCodeBg: 'rgba(30, 33, 40, 0.8)', inlineCodeText: '#f0a0c0', blockquoteBg: 'rgba(35, 38, 45, 0.5)', blockquoteBorder: 'rgba(100, 110, 130, 0.45)', blockquoteText: '#9ca3af' },
     },
     shortcuts: { ...DEFAULT_SHORTCUTS },
-    pinShortcutScope: 'app',
+    pinShortcutScope: 'global',
     pinOffBehavior: 'show',
     aiUrl: 'https://api.deepseek.com/chat/completions',
     aiKey: '',
@@ -551,7 +551,7 @@ export const useSettingStore = defineStore('setting', () => {
         dark: { codeBg: 'rgba(30, 33, 40, 0.8)', codeBorder: 'rgba(55, 60, 70, 0.5)', codeText: '#c9d1d9', inlineCodeBg: 'rgba(30, 33, 40, 0.8)', inlineCodeText: '#f0a0c0', blockquoteBg: 'rgba(35, 38, 45, 0.5)', blockquoteBorder: 'rgba(100, 110, 130, 0.45)', blockquoteText: '#9ca3af' },
       },
       shortcuts: { ...DEFAULT_SHORTCUTS },
-      pinShortcutScope: 'app',
+      pinShortcutScope: 'global',
       pinOffBehavior: 'show',
       aiUrl: 'https://api.deepseek.com/chat/completions',
       aiKey: '',
