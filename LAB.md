@@ -1,6 +1,6 @@
 # MaikNote Lab 使用说明
 
-这是基于 MaikNote 0.15.9 的 Apple Silicon 独立版本。双击 **MaikNote Lab.app** 打开，默认用 **⌥⌘A** 唤出或收起。已有自定义组合以「设置 → 快捷键」为准。应用常驻菜单栏，可从菜单栏退出。
+这是基于 MaikNote 0.15.10 的 Apple Silicon 独立版本。双击 **MaikNote Lab.app** 打开，默认用 **⌥⌘A** 唤出或收起。已有自定义组合以「设置 → 快捷键」为准。应用常驻菜单栏，可从菜单栏退出。
 
 ## 打开后先试这几步
 
