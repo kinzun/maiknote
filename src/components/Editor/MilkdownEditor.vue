@@ -584,16 +584,13 @@ watch(
     }
     const switchedNote = Boolean(oldId && newId && newId !== oldId)
 
-    // 如果是从源码模式切换笔记，需要先同步保存当前笔记的编辑内容
-    if (isSourceMode.value && switchedNote && oldId) {
-      // 确保 textarea 的内容完全同步到 localContent
-      if (sourceTextareaRef.value) {
-        // 手动同步 textarea 的值到 localContent
-        localContent.value = sourceTextareaRef.value.value
+    // 先切换 textarea 绑定的正文。等待旧笔记落盘期间，用户可能再次翻页。
+    const previousSourceId = isSourceMode.value && switchedNote ? oldId : undefined
+    if (previousSourceId && sourceTextareaRef.value) {
+      noteStore.updateNote(previousSourceId, { content: sourceTextareaRef.value.value })
+      if (document.activeElement === sourceTextareaRef.value) {
+        nextTick(() => sourceTextareaRef.value?.focus({ preventScroll: true }))
       }
-      // 直接落盘同步保存，不依赖防抖机制
-      noteStore.updateNote(oldId, { content: localContent.value })
-      await noteStore.persistNoteNow(oldId)
     }
     // 切到新笔记前清掉删除动画残留，避免 wrapper 仍停在 opacity:0 / 缩放的 forwards 终态
     cleanupVortexWrapper()
@@ -604,8 +601,7 @@ watch(
         nextTick(() => applySearchQuery(searchQuery.value))
       }
     }
-    // 切换笔记时保持源码模式状态，不强制重置
-    // isSourceMode.value = false
+    if (previousSourceId) await noteStore.persistNoteNow(previousSourceId)
   },
   { immediate: true }
 )
@@ -1090,9 +1086,10 @@ function handleToggleSourceMode() {
           </button>
         </div>
 
-        <!-- 源码模式编辑 -->
+        <!-- 每篇笔记使用独立的原生撤销栈。 -->
         <textarea
           v-else-if="isSourceMode"
+          :key="currentNote?.id"
           ref="sourceTextareaRef"
           :value="localContent"
           @input="handleSourceInput"

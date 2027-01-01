@@ -755,19 +755,47 @@ async function copySelection() {
   }
 }
 
-// 粘贴剪贴板文本到光标/选区
-async function pasteClipboard() {
+// 编辑器会跨笔记复用。切换、重载或锁定后，旧的异步粘贴不能再写入。
+let documentVersion = 0
+function pasteTarget(version: number) {
   const ed = editor.value
-  if (!ed) return
+  if (version !== documentVersion || !ed || ed.isDestroyed || !ed.isEditable
+    || workspaceStore.switching || noteStore.isLoading || !props.noteId
+    || noteStore.currentNoteId !== props.noteId || props.isLocked) return
+  return ed
+}
+
+async function pasteClipboard() {
+  const version = documentVersion
+  hideContextMenu()
   try {
     const text = await readText()
-    if (text) {
-      ed.chain().focus().insertContent(text).run()
-    }
+    if (text) pasteTarget(version)?.chain().focus().insertContent(text).run()
   } catch (err) {
     console.error('粘贴失败:', err)
   }
-  hideContextMenu()
+}
+
+function insertImageFile(file: File, mime: string) {
+  const version = documentVersion
+  const reader = new FileReader()
+  reader.onload = async () => {
+    if (!pasteTarget(version) || typeof reader.result !== 'string' || !reader.result) return
+    try {
+      const ext = mime.split('/')[1] || 'png'
+      const filename = `img_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`
+      const src = await fileSystem.saveImage(reader.result, filename)
+      const view = pasteTarget(version)?.view
+      if (!view) return
+      const image = view.state.schema.nodes.image.create({ src, alt: '', title: '' })
+      view.dispatch(view.state.tr.replaceSelectionWith(image))
+    } catch (err) {
+      console.error('Failed to save image:', err)
+      showToast(t('toast.imageSaveFailed'))
+    }
+  }
+  reader.onerror = () => showToast(t('toast.imageSaveFailed'))
+  reader.readAsDataURL(file)
 }
 
 // 点击编辑器容器时确保光标正确放置
@@ -3032,7 +3060,7 @@ const editor = useEditor({
     },
     // 复制时粘贴 markdown 源码（含列表、段落、代码块等结构）
     clipboardTextSerializer: (slice) => serializeSelectionToMarkdown(slice),
-    handlePaste(view, event) {
+    handlePaste(_view, event) {
       // 处理粘贴事件，特别是图片粘贴
       const clipboardData = event.clipboardData
       if (!clipboardData) return false
@@ -3060,30 +3088,7 @@ const editor = useEditor({
             return true
           }
 
-          const reader = new FileReader()
-          reader.onload = async (e) => {
-            const dataUrl = e.target?.result as string
-            if (!dataUrl) return
-
-            try {
-              // 生成唯一文件名
-              const timestamp = Date.now()
-              const randomStr = Math.random().toString(36).substring(2, 8)
-              const ext = item.type.split('/')[1] || 'png'
-              const filename = `img_${timestamp}_${randomStr}.${ext}`
-
-              // 保存图片到 iCloud 的 images 文件夹
-              const src = await fileSystem.saveImage(dataUrl, filename)
-
-              // 插进编辑器的用 asset:// 地址（能直接显示），写回笔记时再换成相对路径
-              const imageNode = view.state.schema.nodes.image.create({ src, alt: '', title: '' })
-              view.dispatch(view.state.tr.replaceSelectionWith(imageNode))
-            } catch (err) {
-              console.error('Failed to save image:', err)
-              showToast(t('toast.imageSaveFailed'))
-            }
-          }
-          reader.readAsDataURL(file)
+          insertImageFile(file, item.type)
           return true
         }
       }
@@ -3152,33 +3157,7 @@ const editor = useEditor({
       const selection = TextSelection.near($pos)
       view.dispatch(view.state.tr.setSelection(selection))
 
-      // 异步处理每个图片
-      for (const file of imageFiles) {
-        const reader = new FileReader()
-        reader.onload = async (e) => {
-          const dataUrl = e.target?.result as string
-          if (!dataUrl) return
-
-          try {
-            // 生成唯一文件名
-            const timestamp = Date.now()
-            const randomStr = Math.random().toString(36).substring(2, 8)
-            const ext = file.type.split('/')[1] || 'png'
-            const filename = `img_${timestamp}_${randomStr}.${ext}`
-
-            // 保存图片到 iCloud 的 images 文件夹
-            const src = await fileSystem.saveImage(dataUrl, filename)
-
-            // 插进编辑器的用 asset:// 地址（能直接显示），写回笔记时再换成相对路径
-            const imageNode = view.state.schema.nodes.image.create({ src, alt: '', title: '' })
-            view.dispatch(view.state.tr.replaceSelectionWith(imageNode))
-          } catch (err) {
-            console.error('Failed to save image:', err)
-            showToast(t('toast.imageSaveFailed'))
-          }
-        }
-        reader.readAsDataURL(file)
-      }
+      for (const file of imageFiles) insertImageFile(file, file.type)
 
       return true
     },
@@ -3259,6 +3238,7 @@ const serializeSelectionToMarkdown = (slice: any): string => {
 // 复用整个 Tiptap / ProseMirror 实例、所有扩展与 Vue 组件 DOM，避免销毁重建卡顿，
 // 同时保持所有插件（BubbleMenu / Table / Lowlight / WikiLink 等）状态与生命周期完全一致。
 function resetDocument(markdown: string) {
+  documentVersion++
   const ed = editor.value
   if (!ed || ed.isDestroyed) return
 
@@ -3317,6 +3297,13 @@ watch(
   () => [props.noteId, props.reloadToken] as const,
   ([newId, newToken], [oldId, oldToken]) => {
     if (newId === oldId && newToken === oldToken) return
+    // 已上屏但仍在等待防抖的文字属于上一页，不能经由当前页的 update 回调提交。
+    if (pendingImeUpdate && oldId && oldId !== newId && editor.value && !editor.value.isDestroyed
+      && !workspaceStore.switching && !noteStore.isLoading && noteStore.activeNotes.some(n => n.id === oldId)) {
+      noteStore.updateNote(oldId, { content: getEditorMarkdown() })
+      noteStore.finishDraft(oldId)
+      linkStore.refreshSoon()
+    }
     resetDocument(props.initialContent)
   },
 )
